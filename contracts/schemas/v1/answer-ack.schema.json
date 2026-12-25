@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/answer-ack.schema.json",
+  "title": "AnswerAck v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sitting_id", "epoch", "ack_seq", "highest_committed_seq", "status", "conflicts", "server_time"],
+  "properties": {
+    "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
+    "ack_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "status": {
+      "type": "string",
+      "enum": ["ACCEPTED", "PARTIAL_CONFLICT", "REJECTED_EPOCH", "TRANSFER_REQUIRED"]
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sitting_id", "epoch", "seq", "reason"],
+        "properties": {
+          "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+          "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
+          "seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+          "reason": {
+            "type": "string",
+            "enum": ["stale_epoch", "invalid_epoch", "stale_client", "content_conflict", "after_deadline"]
+          }
+        }
+      }
+    },
+    "server_time": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
+  }
+}

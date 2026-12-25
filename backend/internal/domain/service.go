@@ -1,0 +1,931 @@
+package domain
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"apex/backend/internal/contracts"
+	"apex/backend/internal/store"
+)
+
+// Service implements the durability core on the edge (and can be hosted by
+// central when remote sittings are built later). Every write commits domain rows
+// and outbox rows in one SQLite transaction before returning an acknowledgement.
+type Service struct {
+	DB         *store.DB
+	V          *contracts.Validator
+	StaffToken string // stub for this milestone; replaced by identity module later
+	Now        func() string
+}
+
+func NewService(db *store.DB, v *contracts.Validator, staffToken string) *Service {
+	return &Service{DB: db, V: v, StaffToken: staffToken, Now: contracts.UTCNow}
+}
+
+type Sitting struct {
+	SittingID           string
+	ExamSessionID       string
+	InstitutionID       string
+	State               string
+	ClientToken         string
+	ActiveEpoch         int64
+	AckSeq              int64
+	HighestCommittedSeq int64
+	DeadlineAt          *string
+}
+
+// ProvisionSitting stands in for the signed exam package of step 5. It creates
+// a synthetic sitting with its initial client token and epoch 1.
+func (s *Service) ProvisionSitting(ctx context.Context, sittingID, sittingCode, sessionID, institutionID, clientToken, deadline string) (Sitting, error) {
+	if sittingID == "" || sessionID == "" || institutionID == "" || clientToken == "" {
+		return Sitting{}, newError(CodeInvalidInput, "sitting_id, exam_session_id, institution_id and client_token are required")
+	}
+	now := s.Now()
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO sittings (sitting_id, sitting_code, exam_session_id, institution_id, state, client_token,
+			active_epoch, ack_seq, highest_committed_seq, deadline_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'ACTIVE', ?, 1, 0, 0, ?, ?, ?)`,
+		sittingID, nullString(sittingCode), sessionID, institutionID, clientToken, nullString(deadline), now, now)
+	if err != nil {
+		return Sitting{}, fmt.Errorf("provision sitting: %w", err)
+	}
+	return Sitting{
+		SittingID: sittingID, ExamSessionID: sessionID, InstitutionID: institutionID,
+		State: "ACTIVE", ClientToken: clientToken, ActiveEpoch: 1,
+		DeadlineAt: nullable(deadline),
+	}, nil
+}
+
+type AuthenticateResponse struct {
+	SittingID           string `json:"sitting_id"`
+	ExamSessionID       string `json:"exam_session_id"`
+	ClientToken         string `json:"client_token"`
+	Epoch               int64  `json:"epoch"`
+	HighestCommittedSeq int64  `json:"highest_committed_seq"`
+	State               string `json:"state"`
+}
+
+// Authenticate resolves a one-time sitting code to the sitting's durable client
+// token and current epoch. Identity and code issuance are stubbed for this
+// milestone; the durability core depends only on this contract.
+func (s *Service) Authenticate(ctx context.Context, code string) (AuthenticateResponse, error) {
+	if code == "" {
+		return AuthenticateResponse{}, newError(CodeInvalidInput, "sitting_code is required")
+	}
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return AuthenticateResponse{}, err
+	}
+	defer tx.Rollback()
+	var resp AuthenticateResponse
+	err = tx.QueryRowContext(ctx, `SELECT sitting_id, exam_session_id, client_token, active_epoch,
+		highest_committed_seq, state FROM sittings WHERE sitting_code = ?`, code).Scan(
+		&resp.SittingID, &resp.ExamSessionID, &resp.ClientToken, &resp.Epoch,
+		&resp.HighestCommittedSeq, &resp.State)
+	if err == sql.ErrNoRows {
+		return AuthenticateResponse{}, newError(CodeNotFound, "unknown sitting_code")
+	}
+	if err != nil {
+		return AuthenticateResponse{}, err
+	}
+	return resp, nil
+}
+
+func (s *Service) getSitting(ctx context.Context, tx *sql.Tx, sittingID string) (Sitting, error) {
+	var st Sitting
+	var deadline sql.NullString
+	row := tx.QueryRowContext(ctx, `SELECT sitting_id, exam_session_id, institution_id, state,
+		client_token, active_epoch, ack_seq, highest_committed_seq, deadline_at FROM sittings WHERE sitting_id = ?`, sittingID)
+	err := row.Scan(&st.SittingID, &st.ExamSessionID, &st.InstitutionID, &st.State,
+		&st.ClientToken, &st.ActiveEpoch, &st.AckSeq, &st.HighestCommittedSeq, &deadline)
+	if err == sql.ErrNoRows {
+		return Sitting{}, newError(CodeNotFound, "sitting not found", map[string]string{"sitting_id": sittingID})
+	}
+	if err != nil {
+		return Sitting{}, err
+	}
+	if deadline.Valid {
+		st.DeadlineAt = &deadline.String
+	}
+	return st, nil
+}
+
+func (s *Service) committedSeqs(ctx context.Context, tx *sql.Tx, sittingID string) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT seq FROM answer_ops WHERE sitting_id = ? ORDER BY seq`, sittingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var seqs []int64
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			return nil, err
+		}
+		seqs = append(seqs, seq)
+	}
+	return seqs, rows.Err()
+}
+
+// consecutiveAck returns the highest continuous seq starting from 1.
+func consecutiveAck(seqs []int64) int64 {
+	var ack int64
+	for _, seq := range seqs {
+		if seq == ack+1 {
+			ack = seq
+		} else if seq > ack+1 {
+			break
+		}
+	}
+	return ack
+}
+
+func (s *Service) committedOps(ctx context.Context, tx *sql.Tx, sittingID string) ([]contracts.AnswerOperation, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT sitting_id, epoch, seq, question_id, value, client_time
+		FROM answer_ops WHERE sitting_id = ? ORDER BY epoch, seq`, sittingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ops []contracts.AnswerOperation
+	for rows.Next() {
+		var op contracts.AnswerOperation
+		if err := rows.Scan(&op.SittingID, &op.Epoch, &op.Seq, &op.QuestionID, &op.Value, &op.ClientTime); err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
+	}
+	return ops, rows.Err()
+}
+
+func (s *Service) getReceipt(ctx context.Context, tx *sql.Tx, sittingID string) (*contracts.Receipt, error) {
+	var r contracts.Receipt
+	err := tx.QueryRowContext(ctx, `SELECT submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at
+		FROM submissions WHERE sitting_id = ?`, sittingID).Scan(
+		&r.SubmissionID, &r.SittingID, &r.Epoch, &r.FinalSeq, &r.AnswerHash, &r.Status, &r.SubmittedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// SyncState is the resume endpoint: it reports the server's highest committed
+// seq, active epoch, current answers, and receipt (if any).
+func (s *Service) SyncState(ctx context.Context, sittingID string) (contracts.SittingSyncState, error) {
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return contracts.SittingSyncState{}, err
+	}
+	defer tx.Rollback()
+	st, err := s.getSitting(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.SittingSyncState{}, err
+	}
+	seqs, err := s.committedSeqs(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.SittingSyncState{}, err
+	}
+	ops, err := s.committedOps(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.SittingSyncState{}, err
+	}
+	receipt, err := s.getReceipt(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.SittingSyncState{}, err
+	}
+	highest := int64(0)
+	if len(seqs) > 0 {
+		highest = seqs[len(seqs)-1]
+	}
+	winners := contracts.WinningAnswers(sittingID, ops)
+	answers := make(map[string]string, len(winners))
+	for qid, op := range winners {
+		answers[qid] = op.Value
+	}
+	return contracts.SittingSyncState{
+		SittingID:           sittingID,
+		State:               st.State,
+		ActiveEpoch:         st.ActiveEpoch,
+		AckSeq:              consecutiveAck(seqs),
+		HighestCommittedSeq: highest,
+		Answers:             answers,
+		Receipt:             receipt,
+		ServerTime:          s.Now(),
+	}, nil
+}
+
+func canonicalJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func asMap(v any) (map[string]any, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+type quarantineInput struct {
+	Reason     string
+	RecordType string
+	Raw        any
+}
+
+func quarantineTx(ctx context.Context, tx *sql.Tx, sittingID, now string, q quarantineInput) (contracts.QuarantineRecord, error) {
+	rawMap, err := asMap(q.Raw)
+	if err != nil {
+		return contracts.QuarantineRecord{}, err
+	}
+	rawKey, err := canonicalJSON(rawMap)
+	if err != nil {
+		return contracts.QuarantineRecord{}, err
+	}
+	rec := contracts.QuarantineRecord{
+		QuarantineID:  uuid.NewString(),
+		SittingID:     sittingID,
+		Reason:        q.Reason,
+		RecordType:    q.RecordType,
+		RawPayload:    rawMap,
+		QuarantinedAt: now,
+		Disposition:   "PENDING_REVIEW",
+	}
+	cj, err := canonicalJSON(rec)
+	if err != nil {
+		return contracts.QuarantineRecord{}, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO quarantine
+		(quarantine_id, sitting_id, reason, record_type, raw_key, raw_json, quarantined_at, disposition)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (sitting_id, reason, record_type, raw_key) DO NOTHING`,
+		rec.QuarantineID, rec.SittingID, rec.Reason, rec.RecordType, rawKey, cj, rec.QuarantinedAt, rec.Disposition)
+	if err != nil {
+		return contracts.QuarantineRecord{}, err
+	}
+	// On retry, reuse the existing quarantine_id so outbox dedup stays stable.
+	var existingID, existingJSON string
+	err = tx.QueryRowContext(ctx, `SELECT quarantine_id, raw_json FROM quarantine
+		WHERE sitting_id = ? AND reason = ? AND record_type = ? AND raw_key = ?`,
+		sittingID, q.Reason, q.RecordType, rawKey).Scan(&existingID, &existingJSON)
+	if err != nil {
+		return contracts.QuarantineRecord{}, err
+	}
+	if err := json.Unmarshal([]byte(existingJSON), &rec); err != nil {
+		return contracts.QuarantineRecord{}, err
+	}
+	rec.QuarantineID = existingID
+	return rec, nil
+}
+
+func outboxTx(ctx context.Context, tx *sql.Tx, sessionID, itemType, dedupKey string, payload any, now string) error {
+	m, err := asMap(payload)
+	if err != nil {
+		return err
+	}
+	cj, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO outbox
+		(outbox_id, exam_session_id, item_type, dedup_key, payload_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		uuid.NewString(), sessionID, itemType, dedupKey, string(cj), now)
+	return err
+}
+
+func answerDedupKey(op contracts.AnswerOperation) string {
+	return fmt.Sprintf("%s/%d/%d", op.SittingID, op.Epoch, op.Seq)
+}
+
+// IngestAnswers commits a batch of full-value answer operations atomically with
+// their outbox entries. Identical replays are ignored; conflicting keys, stale
+// epochs and stale client tokens are quarantined and never overwrite answers.
+func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch) (contracts.AnswerAck, error) {
+	if err := s.V.Validate("answer-batch", batch); err != nil {
+		return contracts.AnswerAck{}, newError(CodeInvalidInput, err.Error())
+	}
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return contracts.AnswerAck{}, err
+	}
+	defer tx.Rollback()
+
+	st, err := s.getSitting(ctx, tx, batch.SittingID)
+	if err != nil {
+		return contracts.AnswerAck{}, err
+	}
+	ack := contracts.AnswerAck{
+		SittingID:  batch.SittingID,
+		Epoch:      st.ActiveEpoch,
+		Conflicts:  []contracts.AckConflict{},
+		ServerTime: now,
+	}
+	tokenMatch := strings.EqualFold(batch.ClientToken, st.ClientToken)
+	terminalState := st.State == "SUBMITTED" || st.State == "TIME_EXPIRED" || st.State == "TERMINATED" || st.State == "CANCELLED"
+
+	for _, op := range batch.Operations {
+		if op.SittingID != batch.SittingID || op.Epoch != batch.Epoch {
+			return contracts.AnswerAck{}, newError(CodeInvalidInput, "operation must match batch sitting_id and epoch")
+		}
+		conflict := contracts.AckConflict{SittingID: op.SittingID, Epoch: op.Epoch, Seq: op.Seq}
+
+		// Terminal sittings never accept new operations: they are reviewed by a person.
+		if terminalState {
+			conflict.Reason = "after_deadline"
+			ack.Status = "PARTIAL_CONFLICT"
+			ack.Conflicts = append(ack.Conflicts, conflict)
+			q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+				Reason: "after_deadline", RecordType: "answer_operation", Raw: op,
+			})
+			if err != nil {
+				return contracts.AnswerAck{}, err
+			}
+			if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+				return contracts.AnswerAck{}, err
+			}
+			continue
+		}
+
+		if !tokenMatch || op.Epoch != st.ActiveEpoch {
+			reason := "stale_epoch"
+			if tokenMatch && op.Epoch > st.ActiveEpoch {
+				reason = "invalid_epoch"
+			} else if !tokenMatch && op.Epoch == st.ActiveEpoch {
+				reason = "stale_client"
+			}
+			conflict.Reason = reason
+			ack.Status = "PARTIAL_CONFLICT"
+			if !tokenMatch {
+				ack.Status = "TRANSFER_REQUIRED"
+			}
+			ack.Conflicts = append(ack.Conflicts, conflict)
+			q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+				Reason: reason, RecordType: "answer_operation", Raw: op,
+			})
+			if err != nil {
+				return contracts.AnswerAck{}, err
+			}
+			if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+				return contracts.AnswerAck{}, err
+			}
+			continue
+		}
+
+		cj, err := canonicalJSON(op)
+		if err != nil {
+			return contracts.AnswerAck{}, err
+		}
+		var existing string
+		err = tx.QueryRowContext(ctx, `SELECT canonical_json FROM answer_ops
+			WHERE sitting_id = ? AND epoch = ? AND seq = ?`, op.SittingID, op.Epoch, op.Seq).Scan(&existing)
+		if err == nil {
+			if existing == cj {
+				continue // identical replay, ignored
+			}
+			conflict.Reason = "content_conflict"
+			ack.Status = "PARTIAL_CONFLICT"
+			ack.Conflicts = append(ack.Conflicts, conflict)
+			q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+				Reason: "content_conflict", RecordType: "answer_operation", Raw: op,
+			})
+			if err != nil {
+				return contracts.AnswerAck{}, err
+			}
+			if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+				return contracts.AnswerAck{}, err
+			}
+			continue
+		}
+		if err != sql.ErrNoRows {
+			return contracts.AnswerAck{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO answer_ops
+			(sitting_id, epoch, seq, question_id, value, client_time, canonical_json, committed_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			op.SittingID, op.Epoch, op.Seq, op.QuestionID, op.Value, op.ClientTime, cj, now); err != nil {
+			return contracts.AnswerAck{}, err
+		}
+		if err := outboxTx(ctx, tx, st.ExamSessionID, "answer_operation", answerDedupKey(op), op, now); err != nil {
+			return contracts.AnswerAck{}, err
+		}
+	}
+
+	ackSeq, highest, err := s.refreshSeqs(ctx, tx, st.SittingID, now)
+	if err != nil {
+		return contracts.AnswerAck{}, err
+	}
+	ack.AckSeq = ackSeq
+	ack.HighestCommittedSeq = highest
+	if ack.Status == "" {
+		ack.Status = "ACCEPTED"
+	}
+	if err := tx.Commit(); err != nil {
+		return contracts.AnswerAck{}, err
+	}
+	return ack, nil
+}
+
+func (s *Service) refreshSeqs(ctx context.Context, tx *sql.Tx, sittingID, now string) (int64, int64, error) {
+	seqs, err := s.committedSeqs(ctx, tx, sittingID)
+	if err != nil {
+		return 0, 0, err
+	}
+	ack := consecutiveAck(seqs)
+	highest := int64(0)
+	if len(seqs) > 0 {
+		highest = seqs[len(seqs)-1]
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE sittings SET ack_seq = ?, highest_committed_seq = ?, updated_at = ?
+		WHERE sitting_id = ?`, ack, highest, now, sittingID)
+	return ack, highest, err
+}
+
+// Submit confirms every operation up to final_seq is committed, computes the
+// canonical answer hash, commits the receipt and outbox entry, and returns it.
+// Repeated submits with the same or a different submission_id return the
+// existing receipt.
+func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest) (contracts.Receipt, error) {
+	if err := s.V.Validate("submit-request", req); err != nil {
+		return contracts.Receipt{}, newError(CodeInvalidInput, err.Error())
+	}
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	defer tx.Rollback()
+
+	st, err := s.getSitting(ctx, tx, req.SittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	existing, err := s.getReceipt(ctx, tx, req.SittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	if existing != nil {
+		if existing.SubmissionID != req.SubmissionID {
+			return contracts.Receipt{}, newError(CodeConflict, "sitting already submitted", existing)
+		}
+		return *existing, nil
+	}
+	if req.Epoch != st.ActiveEpoch || !strings.EqualFold(req.ClientToken, st.ClientToken) {
+		return contracts.Receipt{}, newError(CodeTransferNeeded, "submit requires the active epoch and client token")
+	}
+	seqs, err := s.committedSeqs(ctx, tx, req.SittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	ack := consecutiveAck(seqs)
+	if ack < req.FinalSeq {
+		return contracts.Receipt{}, newError(CodeMissingOps,
+			fmt.Sprintf("server holds operations only up to seq %d", ack),
+			map[string]int64{"ack_seq": ack, "final_seq": req.FinalSeq})
+	}
+	receipt, err := s.commitSubmission(ctx, tx, st, req.SubmissionID, req.Epoch, req.FinalSeq, now)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return contracts.Receipt{}, err
+	}
+	return receipt, nil
+}
+
+// Finalize is used when the server's deadline is reached. It commits whatever
+// has been saved so far; late offline arrivals are quarantined on ingest.
+func (s *Service) Finalize(ctx context.Context, sittingID, reason string) (contracts.Receipt, error) {
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	defer tx.Rollback()
+	st, err := s.getSitting(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	existing, err := s.getReceipt(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	if existing != nil {
+		return *existing, nil
+	}
+	seqs, err := s.committedSeqs(ctx, tx, sittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	finalSeq := consecutiveAck(seqs)
+	receipt, err := s.commitSubmission(ctx, tx, st, uuid.NewString(), st.ActiveEpoch, finalSeq, now)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sittings SET state = 'TIME_EXPIRED', updated_at = ? WHERE sitting_id = ?`, now, sittingID); err != nil {
+		return contracts.Receipt{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return contracts.Receipt{}, err
+	}
+	return receipt, nil
+}
+
+func (s *Service) commitSubmission(ctx context.Context, tx *sql.Tx, st Sitting, submissionID string, epoch, finalSeq int64, now string) (contracts.Receipt, error) {
+	ops, err := s.committedOps(ctx, tx, st.SittingID)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	hash, _, err := contracts.CanonicalAnswerHash(st.SittingID, ops)
+	if err != nil {
+		return contracts.Receipt{}, err
+	}
+	var pending int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW'`, st.SittingID).Scan(&pending); err != nil {
+		return contracts.Receipt{}, err
+	}
+	status := "SUBMITTED"
+	if pending > 0 {
+		status = "AWAITING_REVIEW"
+	}
+	receipt := contracts.Receipt{
+		SubmissionID: submissionID,
+		SittingID:    st.SittingID,
+		Epoch:        epoch,
+		FinalSeq:     finalSeq,
+		AnswerHash:   hash,
+		SubmittedAt:  now,
+		Status:       status,
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO submissions
+		(submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		receipt.SubmissionID, receipt.SittingID, receipt.Epoch, receipt.FinalSeq,
+		receipt.AnswerHash, receipt.Status, receipt.SubmittedAt); err != nil {
+		return contracts.Receipt{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sittings SET state = 'SUBMITTED', updated_at = ? WHERE sitting_id = ?`, now, st.SittingID); err != nil {
+		return contracts.Receipt{}, err
+	}
+	if err := outboxTx(ctx, tx, st.ExamSessionID, "receipt", "receipt:"+receipt.SubmissionID, receipt, now); err != nil {
+		return contracts.Receipt{}, err
+	}
+	return receipt, nil
+}
+
+// IngestEvents deduplicates by event_id and quarantines conflicting payloads or
+// unknown schema versions. received_at is server-owned.
+func (s *Service) IngestEvents(ctx context.Context, batch contracts.EventBatch) (contracts.EventAck, error) {
+	if err := s.V.Validate("event-batch", batch); err != nil {
+		return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
+	}
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return contracts.EventAck{}, err
+	}
+	defer tx.Rollback()
+	st, err := s.getSitting(ctx, tx, batch.SittingID)
+	if err != nil {
+		return contracts.EventAck{}, err
+	}
+	ack := contracts.EventAck{
+		SittingID:        batch.SittingID,
+		AcceptedEventIDs: []string{},
+		Conflicts:        []contracts.EventConflict{},
+		ServerTime:       now,
+	}
+	tokenMatch := strings.EqualFold(batch.ClientToken, st.ClientToken)
+	for _, ev := range batch.Events {
+		ev.ReceivedAt = now
+		if ev.SittingID != batch.SittingID {
+			return contracts.EventAck{}, newError(CodeInvalidInput, "event sitting_id must match batch")
+		}
+		var conflictReason string
+		switch {
+		case !tokenMatch:
+			conflictReason = "stale_client"
+		case ev.SchemaVersion != 1:
+			conflictReason = "unknown_schema_version"
+		}
+		if conflictReason == "" {
+			canon := string(ev.CanonicalEventBytes())
+			var existing string
+			err := tx.QueryRowContext(ctx, `SELECT canonical_json FROM events WHERE event_id = ?`, ev.EventID).Scan(&existing)
+			if err == nil {
+				if existing == canon {
+					ack.AcceptedEventIDs = append(ack.AcceptedEventIDs, ev.EventID)
+					continue
+				}
+				conflictReason = "content_conflict"
+			} else if err != sql.ErrNoRows {
+				return contracts.EventAck{}, err
+			} else {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO events (event_id, sitting_id, canonical_json, received_at)
+					VALUES (?, ?, ?, ?)`, ev.EventID, ev.SittingID, canon, now); err != nil {
+					return contracts.EventAck{}, err
+				}
+				payload, err := canonicalJSON(ev)
+				if err != nil {
+					return contracts.EventAck{}, err
+				}
+				if err := outboxTx(ctx, tx, st.ExamSessionID, "event_envelope", "event:"+ev.EventID, json.RawMessage(payload), now); err != nil {
+					return contracts.EventAck{}, err
+				}
+				ack.AcceptedEventIDs = append(ack.AcceptedEventIDs, ev.EventID)
+				continue
+			}
+		}
+		ack.Conflicts = append(ack.Conflicts, contracts.EventConflict{EventID: ev.EventID, Reason: conflictReason})
+		q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+			Reason: conflictReason, RecordType: "event_envelope", Raw: ev,
+		})
+		if err != nil {
+			return contracts.EventAck{}, err
+		}
+		if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+			return contracts.EventAck{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return contracts.EventAck{}, err
+	}
+	return ack, nil
+}
+
+// Transfer requires invigilator approval (stubbed with StaffToken for this
+// milestone). It raises the epoch and rotates the client token; seq never resets.
+func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, staffToken string) (contracts.TransferResponse, error) {
+	if err := s.V.Validate("transfer-request", req); err != nil {
+		return contracts.TransferResponse{}, newError(CodeInvalidInput, err.Error())
+	}
+	if staffToken == "" || staffToken != s.StaffToken {
+		return contracts.TransferResponse{}, newError(CodeForbidden, "invigilator approval required")
+	}
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	defer tx.Rollback()
+
+	var resp contracts.TransferResponse
+	err = tx.QueryRowContext(ctx, `SELECT transfer_id, sitting_id, new_epoch, new_client_token, highest_committed_seq, transferred_at
+		FROM transfers WHERE transfer_id = ?`, req.TransferID).Scan(
+		&resp.TransferID, &resp.SittingID, &resp.Epoch, &resp.ClientToken, &resp.HighestCommittedSeq, &resp.TransferredAt)
+	if err == nil {
+		if resp.SittingID != req.SittingID {
+			return contracts.TransferResponse{}, newError(CodeConflict, "transfer_id belongs to another sitting")
+		}
+		return resp, nil
+	}
+	if err != sql.ErrNoRows {
+		return contracts.TransferResponse{}, err
+	}
+	st, err := s.getSitting(ctx, tx, req.SittingID)
+	if err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	resp = contracts.TransferResponse{
+		TransferID:          req.TransferID,
+		SittingID:           req.SittingID,
+		Epoch:               st.ActiveEpoch + 1,
+		ClientToken:         uuid.NewString(),
+		HighestCommittedSeq: st.HighestCommittedSeq,
+		TransferredAt:       now,
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO transfers
+		(transfer_id, sitting_id, staff_id, reason, new_epoch, new_client_token, highest_committed_seq, transferred_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		resp.TransferID, resp.SittingID, req.StaffID, req.Reason, resp.Epoch, resp.ClientToken,
+		resp.HighestCommittedSeq, resp.TransferredAt); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE sittings SET active_epoch = ?, client_token = ?, updated_at = ?
+		WHERE sitting_id = ?`, resp.Epoch, resp.ClientToken, now, resp.SittingID); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	payload, err := canonicalJSON(resp)
+	if err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if err := outboxTx(ctx, tx, st.ExamSessionID, "transfer", "transfer:"+resp.TransferID, json.RawMessage(payload), now); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	return resp, nil
+}
+
+type OutboxRow struct {
+	OutboxID      string
+	ExamSessionID string
+	ItemType      string
+	DedupKey      string
+	Payload       map[string]any
+	CreatedAt     string
+	Attempts      int64
+}
+
+func (s *Service) PendingOutbox(ctx context.Context, limit int) ([]OutboxRow, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT outbox_id, exam_session_id, item_type, dedup_key, payload_json, created_at, attempts
+		FROM outbox WHERE delivered_at IS NULL ORDER BY created_at, outbox_id LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OutboxRow
+	for rows.Next() {
+		var r OutboxRow
+		var payload string
+		if err := rows.Scan(&r.OutboxID, &r.ExamSessionID, &r.ItemType, &r.DedupKey, &payload, &r.CreatedAt, &r.Attempts); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(payload), &r.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RecordSyncAck marks every acknowledged outbox item delivered (never deleted)
+// and records central's computed answer hashes for the operator-close gate.
+func (s *Service) RecordSyncAck(ctx context.Context, ack contracts.SyncAck) error {
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	seen := map[string]bool{}
+	for _, id := range ack.AcceptedOutboxIDs {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox SET delivered_at = ?, attempts = attempts + 1
+			WHERE outbox_id = ? AND delivered_at IS NULL`, now, id); err != nil {
+			return err
+		}
+		seen[id] = true
+	}
+	for _, c := range ack.Conflicts {
+		if _, err := tx.ExecContext(ctx, `UPDATE outbox SET delivered_at = ?, attempts = attempts + 1
+			WHERE outbox_id = ? AND delivered_at IS NULL`, now, c.OutboxID); err != nil {
+			return err
+		}
+		seen[c.OutboxID] = true
+	}
+	for sittingID, hash := range ack.AnswerHashes {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO central_hashes (sitting_id, answer_hash, confirmed_at)
+			VALUES (?, ?, ?) ON CONFLICT(sitting_id) DO UPDATE SET answer_hash = excluded.answer_hash, confirmed_at = excluded.confirmed_at`,
+			sittingID, hash, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+type CloseReport struct {
+	ExamSessionID   string            `json:"exam_session_id"`
+	PendingOutbox   int               `json:"pending_outbox"`
+	HashMismatches  map[string]string `json:"hash_mismatches"`
+	ClosedAt        string            `json:"closed_at"`
+	ConfirmedHashes map[string]string `json:"confirmed_hashes"`
+}
+
+// OperatorClose enforces the retention gate: nothing may be deleted until
+// central has confirmed matching submission hashes and an operator closes the
+// session.
+func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken string) (CloseReport, error) {
+	if staffToken == "" || staffToken != s.StaffToken {
+		return CloseReport{}, newError(CodeForbidden, "operator approval required")
+	}
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return CloseReport{}, err
+	}
+	defer tx.Rollback()
+	var pending int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox WHERE exam_session_id = ? AND delivered_at IS NULL`, sessionID).Scan(&pending); err != nil {
+		return CloseReport{}, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT s.sitting_id, s.answer_hash, c.answer_hash
+		FROM submissions s LEFT JOIN central_hashes c ON c.sitting_id = s.sitting_id
+		JOIN sittings st ON st.sitting_id = s.sitting_id
+		WHERE st.exam_session_id = ?`, sessionID)
+	if err != nil {
+		return CloseReport{}, err
+	}
+	report := CloseReport{
+		ExamSessionID:   sessionID,
+		PendingOutbox:   pending,
+		HashMismatches:  map[string]string{},
+		ConfirmedHashes: map[string]string{},
+		ClosedAt:        now,
+	}
+	for rows.Next() {
+		var sittingID, edgeHash string
+		var centralHash sql.NullString
+		if err := rows.Scan(&sittingID, &edgeHash, &centralHash); err != nil {
+			rows.Close()
+			return CloseReport{}, err
+		}
+		if !centralHash.Valid || centralHash.String != edgeHash {
+			report.HashMismatches[sittingID] = "edge=" + edgeHash + " central=" + centralHash.String
+		} else {
+			report.ConfirmedHashes[sittingID] = edgeHash
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return CloseReport{}, err
+	}
+	rows.Close()
+	if pending > 0 || len(report.HashMismatches) > 0 {
+		return report, newError(CodeConflict, "session cannot be closed yet", report)
+	}
+	confirmed, err := canonicalJSON(report.ConfirmedHashes)
+	if err != nil {
+		return CloseReport{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO session_closures (exam_session_id, confirmed_hashes, closed_at)
+		VALUES (?, ?, ?)`, sessionID, confirmed, now); err != nil {
+		return CloseReport{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return CloseReport{}, err
+	}
+	return report, nil
+}
+
+// PurgeClosedSession removes the edge's copy only after OperatorClose succeeded.
+func (s *Service) PurgeClosedSession(ctx context.Context, sessionID, staffToken string) error {
+	if staffToken == "" || staffToken != s.StaffToken {
+		return newError(CodeForbidden, "operator approval required")
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var closed string
+	err = tx.QueryRowContext(ctx, `SELECT closed_at FROM session_closures WHERE exam_session_id = ?`, sessionID).Scan(&closed)
+	if err == sql.ErrNoRows {
+		return newError(CodeConflict, "session is not closed")
+	}
+	if err != nil {
+		return err
+	}
+	for _, table := range []string{"outbox", "answer_ops", "events", "quarantine", "transfers", "submissions", "central_hashes", "sittings"} {
+		query := fmt.Sprintf(`DELETE FROM %s WHERE sitting_id IN (SELECT sitting_id FROM sittings WHERE exam_session_id = ?)`, table)
+		if table == "outbox" {
+			query = `DELETE FROM outbox WHERE exam_session_id = ?`
+		}
+		if _, err := tx.ExecContext(ctx, query, sessionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func nullString(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// SortedQuestionIDs is used by tests to assert deterministic answer ordering.
+func SortedQuestionIDs(m map[string]string) []string {
+	ids := make([]string, 0, len(m))
+	for k := range m {
+		ids = append(ids, k)
+	}
+	sort.Strings(ids)
+	return ids
+}
+

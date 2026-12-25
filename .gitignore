@@ -1,0 +1,30 @@
+# Dependencies and build output
+node_modules/
+dist/
+*.log
+
+# Local runtime databases
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Certificates, keys and SEB profiles — never commit these
+*.key
+*.pem
+*.crt
+*.cer
+*.csr
+*.srl
+*.pfx
+*.p12
+*.seb
+certs/
+apex-certs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

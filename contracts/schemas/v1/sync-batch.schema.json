@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/sync-batch.schema.json",
+  "title": "SyncBatch v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sync_id", "edge_device_id", "exam_session_id", "items", "sent_at"],
+  "properties": {
+    "sync_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "edge_device_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "exam_session_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "sent_at": { "$ref": "definitions.schema.json#/$defs/utcDateTime" },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["outbox_id", "item_type", "dedup_key", "payload"],
+        "properties": {
+          "outbox_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+          "item_type": {
+            "type": "string",
+            "enum": ["answer_operation", "event_envelope", "receipt", "quarantine_record", "transfer"]
+          },
+          "dedup_key": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "payload": { "type": "object" }
+        }
+      }
+    }
+  }
+}

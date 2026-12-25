@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/event-batch.schema.json",
+  "title": "EventBatch v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["batch_id", "sitting_id", "client_token", "events"],
+  "properties": {
+    "batch_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "client_token": { "$ref": "definitions.schema.json#/$defs/clientToken" },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": { "$ref": "definitions.schema.json#/$defs/eventEnvelope" }
+    }
+  }
+}

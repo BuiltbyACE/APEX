@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/transfer-response.schema.json",
+  "title": "TransferResponse v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["transfer_id", "sitting_id", "epoch", "client_token", "highest_committed_seq", "transferred_at"],
+  "properties": {
+    "transfer_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
+    "client_token": { "$ref": "definitions.schema.json#/$defs/clientToken" },
+    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "transferred_at": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
+  }
+}

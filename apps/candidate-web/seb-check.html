@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Cache-Control" content="no-store">
+  <title>Apex SEB early check</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #17212b; }
+    h1, h2 { font-size: 1.3rem; }
+    h2 { margin-top: 1.8rem; font-size: 1.05rem; }
+    li { margin: 0.4rem 0; }
+    .pass { color: #0a6b36; font-weight: 600; }
+    .fail { color: #a32626; font-weight: 600; }
+    code, pre { background: #f2f4f6; padding: 0.1rem 0.3rem; border-radius: 3px; }
+    pre { padding: 0.7rem; overflow-x: auto; }
+    button { font: inherit; margin: 0.3rem 0.5rem 0.3rem 0; padding: 0.4rem 0.8rem; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Apex SEB early check</h1>
+  <p>Synthetic connectivity, Config Key, camera and durable-storage check. No student data, names or frames are collected or saved.</p>
+  <ul id="results">
+    <li id="https">HTTPS / trusted certificate: <span class="fail">checking…</span></li>
+    <li id="config-key">SEB Config Key verification: <span class="fail">checking…</span></li>
+    <li id="camera">Camera permission: <span class="fail">checking…</span></li>
+  </ul>
+
+  <h2>Journal and client token survival (real SEB)</h2>
+  <p>
+    The candidate journal and client token are stored in SEB's browser <code>localStorage</code> under
+    <code id="storage-key">apex.journal.v1.&lt;sitting_id&gt;</code>, inside the SEB browser profile under
+    <code>%LOCALAPPDATA%\SafeExamBrowser\</code>. They are scoped to this exact origin
+    (<code id="origin"></code>) and are erased by:
+    <em>Clear browser session when starting an exam or starting SEB</em>,
+    <em>Clear browser session when ending an exam or terminating SEB</em>,
+    <em>Delete cache when re-configuring or terminating SEB</em> (with session clearing on),
+    <em>removeLocalStorage = true</em>, or deleting <code>%LOCALAPPDATA%\SafeExamBrowser\</code>.
+  </p>
+  <p>
+    1. Click <strong>Write known entries</strong>. 2. Close SEB (or kill <code>SafeExamBrowser.exe</code>,
+    or cut power) and reopen this exact URL in SEB. 3. Click <strong>Inspect what survived</strong> and
+    record the exact output below.
+  </p>
+  <button id="write" type="button">Write known entries</button>
+  <button id="inspect" type="button">Inspect what survived</button>
+  <pre id="survival-report">No check run yet.</pre>
+
+  <script>
+    const SITTING = '00000000-0000-4000-8000-000000000001';
+    const TOKEN = '44444444-4444-4444-8444-444444444444';
+    const KEY = 'apex.journal.v1.' + SITTING;
+    const Q1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+    const Q2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+    const NOW = new Date().toISOString();
+    document.getElementById('storage-key').textContent = KEY;
+    document.getElementById('origin').textContent = location.origin;
+
+    function set(id, ok, text) {
+      const el = document.querySelector('#' + id + ' span');
+      el.className = ok ? 'pass' : 'fail';
+      el.textContent = text;
+    }
+    set('https', window.isSecureContext, window.isSecureContext ? 'pass' : 'fail: camera requires HTTPS with a trusted certificate');
+
+    // SEB sends X-SafeExamBrowser-ConfigKeyHash = SHA256(requestURL + Config Key)
+    // automatically when sendBrowserExamKey = true. SEB 3.4+ Windows also exposes
+    // the same URL-hashed value as SafeExamBrowser.security.configKey (JS API).
+    const jsKey = window.SafeExamBrowser && window.SafeExamBrowser.security
+      ? window.SafeExamBrowser.security.configKey : '';
+    const headers = jsKey ? { 'X-Apex-SEB-Config-Key': jsKey } : {};
+    fetch('/api/v1/seb-check', { headers })
+      .then((r) => r.json())
+      .then((data) => set('config-key', data.config_key_verified && data.config_key_required,
+        data.config_key_required
+          ? (data.config_key_verified ? 'pass: X-SafeExamBrowser-ConfigKeyHash matches pinned Config Key' : 'fail: wrong or missing Config Key')
+          : 'NOT ENFORCED (development mode)'))
+      .catch(() => set('config-key', false, 'fail: edge unreachable'));
+
+    (async () => {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        set('camera', false, 'fail: camera API unavailable');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        for (const track of stream.getTracks()) track.stop();
+        set('camera', true, 'pass: permission granted, stream discarded without saving frames');
+      } catch (e) {
+        set('camera', false, 'fail: ' + (e && e.name ? e.name : 'permission denied'));
+      }
+    })();
+
+    const reportEl = document.getElementById('survival-report');
+    document.getElementById('write').addEventListener('click', () => {
+      const snapshot = {
+        sitting_id: SITTING,
+        client_token: TOKEN,
+        epoch: 1,
+        ack_seq: 1,
+        operations: [
+          { sitting_id: SITTING, epoch: 1, seq: 1, question_id: Q1, value: 'SEB-SURVIVAL-Q1', client_time: NOW },
+          { sitting_id: SITTING, epoch: 1, seq: 2, question_id: Q2, value: 'SEB-SURVIVAL-Q2', client_time: NOW },
+        ],
+      };
+      localStorage.setItem(KEY, JSON.stringify(snapshot));
+      reportEl.textContent = 'WROTE key=' + KEY + '\n' + JSON.stringify({
+        origin: location.origin,
+        client_token: snapshot.client_token,
+        epoch: snapshot.epoch,
+        ack_seq: snapshot.ack_seq,
+        operations: snapshot.operations.map((o) => `${o.seq}:${o.question_id}=${o.value}`),
+        expected_next_seq: 3,
+        expected_pending: [2],
+      }, null, 2);
+    });
+
+    document.getElementById('inspect').addEventListener('click', () => {
+      const raw = localStorage.getItem(KEY);
+      if (!raw) {
+        reportEl.textContent = 'NOTHING SURVIVED for key=' + KEY + ' on origin=' + location.origin +
+          '\nclient_token=<missing> epoch=<missing> ack_seq=<missing> operations=[] next_seq=1' +
+          '\nCause: SEB cleared its browser session/localStorage, a different origin was used, or the profile was deleted.';
+        return;
+      }
+      try {
+        const snap = JSON.parse(raw);
+        const ops = Array.isArray(snap.operations) ? snap.operations : [];
+        const nextSeq = ops.reduce((m, o) => Math.max(m, o.seq || 0), 0) + 1;
+        const pending = ops.filter((o) => o.seq > (snap.ack_seq || 0)).map((o) => o.seq);
+        reportEl.textContent = 'SURVIVED key=' + KEY + '\n' + JSON.stringify({
+          origin: location.origin,
+          sitting_id: snap.sitting_id,
+          client_token: snap.client_token || '<missing>',
+          epoch: snap.epoch,
+          ack_seq: snap.ack_seq,
+          next_seq: nextSeq,
+          pending_seqs: pending,
+          operations: ops.map((o) => `${o.seq}:${o.question_id}=${o.value}`),
+        }, null, 2);
+      } catch (err) {
+        reportEl.textContent = 'UNREADABLE entry for key=' + KEY + ': ' + String(err);
+      }
+    });
+  </script>
+</body>
+</html>

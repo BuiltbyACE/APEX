@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/sitting-sync-state.schema.json",
+  "title": "SittingSyncState v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sitting_id", "state", "active_epoch", "ack_seq", "highest_committed_seq", "answers", "receipt", "server_time"],
+  "properties": {
+    "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "state": { "$ref": "definitions.schema.json#/$defs/sittingState" },
+    "active_epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
+    "ack_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "answers": {
+      "type": "object",
+      "description": "Current full answer value per question_id, derived from committed operations",
+      "additionalProperties": { "type": "string" }
+    },
+    "receipt": {
+      "oneOf": [
+        { "$ref": "definitions.schema.json#/$defs/receipt" },
+        { "type": "null" }
+      ]
+    },
+    "server_time": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
+  }
+}

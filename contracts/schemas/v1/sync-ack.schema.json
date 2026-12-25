@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/sync-ack.schema.json",
+  "title": "SyncAck v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sync_id", "accepted_outbox_ids", "conflicts", "answer_hashes", "committed_at"],
+  "properties": {
+    "sync_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "accepted_outbox_ids": {
+      "type": "array",
+      "items": { "$ref": "definitions.schema.json#/$defs/uuid" }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["outbox_id", "dedup_key", "reason"],
+        "properties": {
+          "outbox_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+          "dedup_key": { "type": "string" },
+          "reason": { "type": "string", "enum": ["content_conflict", "unknown_schema_version"] }
+        }
+      }
+    },
+    "answer_hashes": {
+      "type": "object",
+      "description": "Canonical answer hash computed by central for each sitting with a committed submission",
+      "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    },
+    "committed_at": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/event-ack.schema.json",
+  "title": "EventAck v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sitting_id", "accepted_event_ids", "conflicts", "server_time"],
+  "properties": {
+    "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "accepted_event_ids": {
+      "type": "array",
+      "items": { "$ref": "definitions.schema.json#/$defs/uuid" }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["event_id", "reason"],
+        "properties": {
+          "event_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+          "reason": { "type": "string", "enum": ["content_conflict", "unknown_schema_version", "stale_client"] }
+        }
+      }
+    },
+    "server_time": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
+  }
+}

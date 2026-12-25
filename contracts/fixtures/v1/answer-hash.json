@@ -1,0 +1,136 @@
+{
+  "domain_separator": "APEX-ANSWERS-V1",
+  "algorithm": "SHA-256 over length-prefixed canonical answer set v1",
+  "cases": [
+    {
+      "name": "empty",
+      "sitting_id": "11111111-1111-4111-8111-111111111111",
+      "operations": [],
+      "expected_hash": "31f673dec9ccf5f5635697acf9d416f102c672d60d1e3e72f7d67b30f6c89f0f",
+      "winning_question_ids": []
+    },
+    {
+      "name": "single",
+      "sitting_id": "11111111-1111-4111-8111-111111111111",
+      "operations": [
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 1,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "42",
+          "client_time": "2026-12-25T06:00:00Z"
+        }
+      ],
+      "expected_hash": "c02ebcf17b6ffdb4a9ed65191643c9b25fd4feedd18b73dd6baa018fea2e22fa",
+      "winning_question_ids": [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+      ]
+    },
+    {
+      "name": "multi_and_unicode",
+      "sitting_id": "11111111-1111-4111-8111-111111111111",
+      "operations": [
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 4,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+          "value": "line1\nline2|??",
+          "client_time": "2026-12-25T06:00:00Z"
+        },
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 2,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "hello, \"world\"",
+          "client_time": "2026-12-25T06:00:00Z"
+        },
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 3,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+          "value": "",
+          "client_time": "2026-12-25T06:00:00Z"
+        },
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 1,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "first draft",
+          "client_time": "2026-12-25T06:00:00Z"
+        }
+      ],
+      "expected_hash": "42cc0db45f883b9ebd9a7b27865fe3dc621db8ff8598ce982cedb8e7a9b0e3b5",
+      "winning_question_ids": [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3"
+      ]
+    },
+    {
+      "name": "epoch_continuation",
+      "sitting_id": "11111111-1111-4111-8111-111111111111",
+      "operations": [
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 1,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "old",
+          "client_time": "2026-12-25T06:00:00Z"
+        },
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 2,
+          "seq": 2,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "new",
+          "client_time": "2026-12-25T06:00:00Z"
+        },
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 3,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+          "value": "kept",
+          "client_time": "2026-12-25T06:00:00Z"
+        }
+      ],
+      "expected_hash": "47e6a51a75aca59b30f5f4e88c62ba8a66e5aa614f00f0ec629976d5964ea7e0",
+      "winning_question_ids": [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2"
+      ]
+    },
+    {
+      "name": "replay_duplicate",
+      "sitting_id": "11111111-1111-4111-8111-111111111111",
+      "operations": [
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 1,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "42",
+          "client_time": "2026-12-25T06:00:00Z"
+        },
+        {
+          "sitting_id": "11111111-1111-4111-8111-111111111111",
+          "epoch": 1,
+          "seq": 1,
+          "question_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+          "value": "42",
+          "client_time": "2026-12-25T06:00:00Z"
+        }
+      ],
+      "expected_hash": "c02ebcf17b6ffdb4a9ed65191643c9b25fd4feedd18b73dd6baa018fea2e22fa",
+      "winning_question_ids": [
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+      ]
+    }
+  ]
+}

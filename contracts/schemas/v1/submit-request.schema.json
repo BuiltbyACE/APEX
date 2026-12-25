@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apex.local/schemas/v1/submit-request.schema.json",
+  "title": "SubmitRequest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["submission_id", "sitting_id", "epoch", "client_token", "final_seq", "client_time"],
+  "properties": {
+    "submission_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
+    "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
+    "client_token": { "$ref": "definitions.schema.json#/$defs/clientToken" },
+    "final_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "client_time": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
+  }
+}
