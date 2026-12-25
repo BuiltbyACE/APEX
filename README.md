@@ -1,2 +1,311 @@
+ 
 # APEX
-APEX (Assessment, Protection, Examination &amp; Experience) is an examination integrity platform designed to deliver secure, reliable assessments across supervised labs and remote environments. It combines exam delivery, answer durability, monitoring, evidence management, and human-led integrity reviews through a modular, privacy-first architecture.
+### Assessment, Protection, Examination & Experience
+
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=3000&pause=900&color=2563EB&center=true&vCenter=true&width=750&lines=The+Examination+Integrity+Platform;Reliable+Digital+Examinations;Built+for+Trust%2C+Resilience+and+Integrity" alt="APEX animated introduction" />
+</p>
+
+<p align="center">
+  <strong>A platform for delivering reliable examinations and protecting assessment integrity.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Status-Early%20Development-blue" alt="Development status" />
+  <img src="https://img.shields.io/badge/License-Proprietary-red" alt="Proprietary license" />
+  <img src="https://img.shields.io/badge/Architecture-Modular%20Monolith-64748b" alt="Architecture" />
+  <img src="https://img.shields.io/badge/Privacy-First-16a34a" alt="Privacy first" />
+</p>
+
+---
+
+## Overview
+
+APEX is an examination integrity platform being developed to support secure, reliable digital assessments in supervised computer laboratories and, eventually, remote examination environments.
+
+It is designed around a fundamental principle:
+
+**An examination system must protect the integrity of an assessment without compromising the candidate's ability to complete it.**
+
+APEX brings together examination delivery, answer persistence, session management, monitoring, technical event reporting, and human-led integrity review under one platform.
+
+It is being developed as a standalone system that can integrate with existing Student Information Systems (SIS) and Learning Management Systems (LMS), beginning with Mnara.
+
+## What APEX is being built to do
+
+- Deliver and manage digital examinations.
+- Maintain reliable answer saving and recovery.
+- Support supervised laboratory examinations and future remote examinations.
+- Monitor examination-session and device health.
+- Record technical events separately from integrity observations.
+- Provide invigilators with examination-session visibility.
+- Support evidence-based, human-led examination investigations.
+- Integrate with existing school and education platforms.
+
+## Development status
+
+<blockquote>
+  APEX has an implemented examination foundation. Core contracts, answer durability, edge-to-central synchronization, and automated failure testing are in place. Real-world hardware validation, privacy approval, and pilot features remain outstanding.
+</blockquote>
+
+| Component | Status |
+|---|---|
+| Shared API contracts and schemas | Implemented |
+| Go and TypeScript contract validation | Implemented |
+| Answer durability core | Implemented |
+| SQLite edge persistence | Implemented |
+| Edge-to-central outbox | Implemented |
+| Candidate answer journal | Implemented |
+| Automated failure harness | Implemented |
+| SEB early-check protocol and page | Implemented |
+| Physical power-loss verification | Pending |
+| Real Safe Exam Browser validation | Pending |
+| Python camera prototype | Deferred |
+| Examination authoring interface | Not built |
+| Invigilator dashboard | Not built |
+| AI analysis and observations | Deferred |
+| Investigation and evidence management | Not built |
+| Home examination mode | Future milestone |
+
+**Important:** Passing automated tests does not establish that APEX has passed physical hardware tests or is ready for live examinations.
+
+## Architecture
+
+APEX follows a modular architecture with a Go examination core, TypeScript candidate interface, Python analysis components planned for later milestones, and separate edge and central deployment roles.
+
+```mermaid
+flowchart TB
+    subgraph Candidate["Candidate Environment"]
+        UI["Candidate Examination Client"]
+        JOURNAL["Local Answer Journal"]
+        SEB["Safe Exam Browser"]
+        UI --> JOURNAL
+        UI --> SEB
+    end
+
+    subgraph Edge["School Laboratory Edge"]
+        API["Go Examination Core"]
+        DB[("SQLite")]
+        OUTBOX["Synchronization Outbox"]
+        API --> DB
+        DB --> OUTBOX
+    end
+
+    subgraph Central["Central Platform"]
+        CENTRAL["Central Go Services"]
+        PG[("PostgreSQL")]
+        INTEGRATION["External Integrations"]
+        CENTRAL --> PG
+        PG --> INTEGRATION
+    end
+
+    subgraph Future["Future Components"]
+        MONITOR["Monitoring Services"]
+        AI["Python Analysis Workers"]
+        REVIEW["Human Review"]
+    end
+
+    UI --> API
+    OUTBOX --> CENTRAL
+    API -.-> MONITOR
+    MONITOR -.-> AI
+    AI -.-> REVIEW
+```
+
+The edge deployment is intended to allow a provisioned laboratory examination to continue during an internet outage, with synchronization to the central platform when connectivity returns.
+
+The actual offline and recovery guarantees remain subject to hardware validation.
+
+## Technology
+
+| Technology | Responsibility |
+|---|---|
+| Go | Examination core, APIs, durability and synchronization |
+| TypeScript | Candidate-facing application and shared contracts |
+| Python | Planned computer-vision and analysis components |
+| SQLite | Local edge persistence |
+| PostgreSQL | Central data persistence |
+| Safe Exam Browser | Candidate examination environment, subject to compatibility testing |
+
+The technology choices are deliberate. Each component has a defined responsibility, and modules communicate through versioned contracts.
+
+## Answer durability
+
+Answer reliability is a foundational part of APEX.
+
+The system distinguishes between three important states:
+
+```text
+CANDIDATE JOURNAL
+       |
+       v
+EDGE ACKNOWLEDGED
+       |
+       v
+CENTRAL SYNCHRONIZED
+```
+
+- **Candidate journal:** The candidate's latest answer operation has been recorded locally.
+- **Edge acknowledged:** The edge server has committed the operation and acknowledged it.
+- **Central synchronized:** The central platform has received and committed the operation.
+
+APEX must never display a successful save or submission confirmation without the corresponding verified acknowledgement.
+
+The durability implementation includes:
+
+- Full-value answer operations.
+- Monotonic sequence numbers.
+- Epoch-based session transfers.
+- Duplicate request handling.
+- Conflict quarantine.
+- Idempotent submission.
+- Canonical submission receipts.
+- Commit-before-acknowledgement.
+- Edge-to-central synchronization.
+
+## Examination integrity
+
+APEX is designed around the separation of technical failures, automated observations, and human decisions.
+
+```mermaid
+flowchart LR
+    EVENT["Technical Event"] --> LOG["Event Record"]
+    SIGNAL["Automated Observation"] --> POLICY["Risk Assessment"]
+    POLICY --> REVIEW["Human Review"]
+    REVIEW --> FINDING["Human Finding"]
+```
+
+A camera disconnect, network outage, or device failure is a technical event. It is not automatically evidence of misconduct.
+
+Future monitoring and AI components may help identify conditions requiring human attention. They will not independently declare a candidate guilty of misconduct.
+
+## Privacy and security
+
+Privacy and security are architectural requirements, not features to add at the end.
+
+Current design principles include:
+
+- Collect only information necessary for the examination.
+- No candidate images are saved or transmitted in the initial pilot design.
+- No default continuous audio or video recording.
+- Monitoring failures must not prevent candidates from answering or submitting.
+- Technical failures must not automatically count against candidates.
+- Examination events and staff actions must be auditable.
+- Access must be controlled and institution-scoped.
+- Mock examination results must remain isolated from production academic records.
+
+Privacy/legal approval, the DPIA, consent arrangements, retention policy, and related institutional requirements remain open gates before real student data can be used.
+
+## Safe Exam Browser
+
+APEX intends to integrate with official Safe Exam Browser clients rather than immediately building a custom lockdown browser.
+
+The early-check implementation includes:
+
+- HTTPS readiness checks.
+- Browser Exam Key / Config Key verification.
+- Camera permission testing.
+- Camera stream shutdown after permission verification.
+- No image capture or storage during the early check.
+
+Compatibility with the school's actual devices, operating systems, SEB versions, and configuration remains unverified.
+
+## Current testing
+
+The project includes automated tests for important failure scenarios, including:
+
+- Internet interruption.
+- Candidate disconnection.
+- Answer replay and duplicate handling.
+- Submission retries.
+- Edge service restart.
+- Session transfer between candidate machines.
+- Deadline finalization.
+- Late answer quarantine.
+- Synchronization conflicts.
+- Operator close verification.
+
+The Go backend build and tests, along with candidate application tests and TypeScript type checking, have been reported as passing locally.
+
+### Validation still required
+
+| Validation | Current position |
+|---|---|
+| Real SEB examination environment | Pending |
+| Physical power-cut recovery | Pending |
+| Actual disk flush behavior | Pending |
+| School network and edge hardware | Pending |
+| Privacy and legal approval | Pending |
+| Mnara infrastructure survey | Pending |
+
+## Initial pilot direction
+
+The first intended deployment is a supervised school computer laboratory, with Year 10 and Year 11 as the proposed initial cohort.
+
+The first examination is intended to be a non-graded mock assessment.
+
+The pilot must pass its reliability, security, privacy, and operational gates before any live graded examination is considered.
+
+Mock results must remain isolated from production report cards.
+
+## Repository structure
+
+```text
+APEX/
+│
+├── apps/
+│   └── candidate-web/
+│
+├── backend/
+│   └── internal/
+│       └── contracts/
+│
+├── contracts/
+│   ├── schemas/
+│   │   └── v1/
+│   ├── fixtures/
+│   │   └── v1/
+│   └── README.md
+│
+├── docs/
+│   ├── architecture/
+│   │   └── foundation.md
+│   ├── privacy/
+│   │   └── checklist.md
+│   ├── testing/
+│   │   ├── failure-harness.md
+│   │   └── seb-early-check.md
+│   └── adr/
+│
+└── README.md
+```
+
+This is a high-level view of the current foundation, not a claim that every planned module or directory has been implemented.
+
+## Development principles
+
+1. Reliability before monitoring.
+2. No acknowledged answer should be lost.
+3. Technical failure is not misconduct.
+4. Human beings make final integrity decisions.
+5. Monitoring must never compromise examination delivery.
+6. Data collection must be proportionate and privacy-conscious.
+7. Contracts define module boundaries.
+8. Automated test results must not be confused with real-world validation.
+
+## Project ownership
+
+APEX is developed and maintained by **SafariStack Solutions**.
+
+It is proprietary software. Access to this repository does not grant permission to copy, modify, redistribute, sublicense, or commercially use the software without prior written authorization.
+
+All rights reserved.
+
+---
+
+<p align="center">
+  <strong>APEX</strong><br/>
+  Assessment. Protection. Examination. Experience.
+  <br/><br/>
+  <sub>Built by SafariStack Solutions</sub>
+</p>
