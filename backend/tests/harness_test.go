@@ -119,7 +119,7 @@ func (h *harness) startEdge() {
 		CentralToken: centralToken,
 		EdgeDeviceID: "edge-test-1",
 		SEBConfigKey: h.sebKey,
-		SEBCheckHTML: filepath.Join(h.contractsDir, "..", "..", "apps", "candidate-web", "seb-check.html"),
+		SEBCheckHTML: filepath.Join(h.contractsDir, "..", "..", "..", "apps", "candidate-web", "seb-check.html"),
 	})
 	if err != nil {
 		h.t.Fatalf("start edge: %v", err)

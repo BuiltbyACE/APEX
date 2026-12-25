@@ -43,7 +43,9 @@ Counts are for one `go test ./... -count=1` run with the default `APEX_GATE_REPE
 
 | Test | Simulated | Runs |
 |---|---|---|
-| `TestConfigKeyAndStaffAuthorization` | Missing `X-SafeExamBrowser-ConfigKeyHash` → 403; wrong hash → 403; real URL-hashed `SHA256(requestURL + Config Key)` → 200; SEB 3.4+ JS API `X-Apex-SEB-Config-Key` fallback → 200; transfer without/with `X-Staff-Token` → 403/200. | 1 |
+| `TestConfigKeyAndStaffAuthorization` | Missing `X-SafeExamBrowser-ConfigKeyHash` → 403; wrong hash → 403; real URL-hashed `SHA256(requestURL + Config Key)` → 200; SEB 3.3.2+ JS API `X-Apex-SEB-Config-Key` + `X-Apex-SEB-Page-URL` fallback → 200; transfer without/with `X-Staff-Token` → 403/200. | 1 |
+| `TestJSAPIConfigKeyVerifiedAgainstPageURL` | Independent SHA-256 vector for `https://localhost:8443/seb-check?session=1` + 9 live cases: JS API value with declared page URL → 200; fragment stripped → 200; different query/path, API-request-URL hash, different origin, missing page URL, wrong Config Key → 403; standard SEB HTTP header → 200. | 1 (9 subtests) |
+| `TestSEBCheckPageServesProbeModule` | `/seb-check` and `/seb-probe.js` served from `-seb-check-html` directory; both reject wrong Config Key with 403. | 1 |
 | `TestOperatorCloseBlockedUntilHashesMatch` | `OperatorClose` before outbox sync → conflict (409-equivalent), no deletion. | 1 |
 | `TestDeadlineFinalizeAndLateArrivalsQuarantined` | `Finalize` commits saved answer; 1 late offline answer → `after_deadline` quarantine, receipt hash unchanged, quarantine synced to central. | 1 |
 
@@ -55,6 +57,7 @@ Counts are for one `go test ./... -count=1` run with the default `APEX_GATE_REPE
 | `apps/candidate-web/test/contracts.test.ts` | Same 25 shared cases + 5 hash vectors. | 1 each (TypeScript) |
 | `apps/candidate-web/test/journal.test.ts` | 6 tests: journal/token power-cut reconstruction, resume numbering, token loss → `TRANSFER_REQUIRED`, no false `Saved`, camera stream stopped, insecure context fails closed. | 1 each |
 | `apps/candidate-web/test/seb-survival.test.ts` | 4 tests on real `fsync`'d file storage writing a known token and 2 known entries, then reporting exact survival after (1) clean close/reopen, (2) fresh OS process with no graceful shutdown (kill), (3) simulated power loss with RAM discarded, (4) cleared profile/localStorage → `TRANSFER_REQUIRED` with token and operations lost. | 1 each |
+| `apps/candidate-web/test/seb-probe.test.ts` | 5 tests on the browser probe module (`seb-probe.js`): exact known token + 2 entries in `localStorage` and IndexedDB `durability: 'strict'` (in-memory IDB double), exact delay recording (`written_at`, `approx_write_to_inspection_ms`, `recorded_delay_ms`), and cleared-backend loss reports. Simulates the IDB API contract; does not prove real Chromium/CEF disk flush. | 1 each |
 
 Repetitions are configurable with `APEX_GATE_REPEAT` for G3 and G9; the counts above are what `go test ./... -count=1` executed in the final verification run.
 

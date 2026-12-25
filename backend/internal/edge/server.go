@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"apex/backend/internal/contracts"
@@ -71,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /seb-check", s.sebCheckPage)
+	mux.HandleFunc("GET /seb-probe.js", s.sebProbeJS)
 	mux.HandleFunc("GET /api/v1/seb-check", s.sebCheckJSON)
 	mux.HandleFunc("POST /api/v1/sittings/authenticate", s.authenticate)
 	mux.HandleFunc("GET /api/v1/sittings/{id}", s.syncState)
@@ -105,22 +107,45 @@ func requestURL(r *http.Request) string {
 	return u.String()
 }
 
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Host, b.Host)
+}
+
 func (s *Server) verifySEB(r *http.Request) bool {
 	if s.SEBConfigKey == "" {
 		return true // development only; pilot policy sets a pinned Config Key
 	}
-	want := ConfigKeyHash(requestURL(r), s.SEBConfigKey)
-	// SEB sends X-SafeExamBrowser-ConfigKeyHash on every request when
-	// sendBrowserExamKey = true. SEB 3.4+ Windows also exposes the same
-	// URL-hashed value via SafeExamBrowser.security.configKey (JS API); the page
-	// can forward it in X-Apex-SEB-Config-Key when HTTP header keys are disabled.
-	for _, header := range []string{"X-SafeExamBrowser-ConfigKeyHash", "X-Apex-SEB-Config-Key"} {
-		got := strings.ToLower(strings.TrimSpace(r.Header.Get(header)))
-		if got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
-			return true
-		}
+	reqURL := requestURL(r)
+
+	// 1. Standard SEB header: SHA-256(this absolute request URL + Config Key),
+	//    sent by SEB on every HTTP request when sendBrowserExamKey = true.
+	gotHeader := strings.ToLower(strings.TrimSpace(r.Header.Get("X-SafeExamBrowser-ConfigKeyHash")))
+	if gotHeader != "" && subtle.ConstantTimeCompare([]byte(gotHeader), []byte(ConfigKeyHash(reqURL, s.SEBConfigKey))) == 1 {
+		return true
 	}
-	return false
+
+	// 2. SEB 3.3.2+ Windows JS API: SafeExamBrowser.security.configKey is
+	//    SHA-256(pageURL + Config Key), where pageURL is the URL of the document
+	//    that queried the API (absolute, fragment removed). The page declares
+	//    that page URL in X-Apex-SEB-Page-URL and forwards the value in
+	//    X-Apex-SEB-Config-Key. Verify the key against the declared page URL,
+	//    and require that page URL to be same-origin with this request.
+	pageURL := strings.TrimSpace(r.Header.Get("X-Apex-SEB-Page-URL"))
+	jsKey := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Apex-SEB-Config-Key")))
+	if pageURL == "" || jsKey == "" {
+		return false
+	}
+	u, err := url.Parse(pageURL)
+	if err != nil || !u.IsAbs() {
+		return false
+	}
+	reqParsed, err := url.Parse(reqURL)
+	if err != nil || !sameOrigin(u, reqParsed) {
+		return false
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+	return subtle.ConstantTimeCompare([]byte(jsKey), []byte(ConfigKeyHash(u.String(), s.SEBConfigKey))) == 1
 }
 
 func (s *Server) checkSEB(w http.ResponseWriter, r *http.Request) bool {
@@ -166,10 +191,31 @@ func (s *Server) sebCheckPage(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
+func (s *Server) sebProbeJS(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSEB(w, r) {
+		return
+	}
+	if s.SEBCheckHTML == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "seb-check page not configured"})
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(s.SEBCheckHTML), "seb-probe.js"))
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "seb-probe.js unavailable"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
 func (s *Server) sebCheckJSON(w http.ResponseWriter, r *http.Request) {
+	if !s.checkSEB(w, r) {
+		return
+	}
 	resp := map[string]any{
 		"config_key_required": s.SEBConfigKey != "",
-		"config_key_verified": s.verifySEB(r),
+		"config_key_verified": true,
 		"secure_context_hint": "camera requires HTTPS and a trusted certificate",
 		"server_time":         contracts.UTCNow(),
 	}

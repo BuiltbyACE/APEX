@@ -6,7 +6,7 @@
   <meta http-equiv="Cache-Control" content="no-store">
   <title>Apex SEB early check</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #17212b; }
+    body { font-family: system-ui, sans-serif; max-width: 58rem; margin: 2rem auto; padding: 0 1rem; color: #17212b; }
     h1, h2 { font-size: 1.3rem; }
     h2 { margin-top: 1.8rem; font-size: 1.05rem; }
     li { margin: 0.4rem 0; }
@@ -15,6 +15,8 @@
     code, pre { background: #f2f4f6; padding: 0.1rem 0.3rem; border-radius: 3px; }
     pre { padding: 0.7rem; overflow-x: auto; }
     button { font: inherit; margin: 0.3rem 0.5rem 0.3rem 0; padding: 0.4rem 0.8rem; cursor: pointer; }
+    label { display: block; margin: 0.8rem 0; }
+    input { font: inherit; padding: 0.3rem; width: 7rem; }
   </style>
 </head>
 <body>
@@ -26,34 +28,43 @@
     <li id="camera">Camera permission: <span class="fail">checking…</span></li>
   </ul>
 
-  <h2>Journal and client token survival (real SEB)</h2>
+  <h2>Journal and client token survival (real SEB): localStorage vs IndexedDB strict</h2>
   <p>
     The candidate journal and client token are stored in SEB's browser <code>localStorage</code> under
-    <code id="storage-key">apex.journal.v1.&lt;sitting_id&gt;</code>, inside the SEB browser profile under
-    <code>%LOCALAPPDATA%\SafeExamBrowser\</code>. They are scoped to this exact origin
-    (<code id="origin"></code>) and are erased by:
+    <code id="storage-key">apex.journal.v1.&lt;sitting_id&gt;</code>. The probe writes the exact same known
+    snapshot to <strong>both</strong> <code>localStorage</code> and IndexedDB
+    (<code>durability: 'strict'</code>, database <code>apex-seb-survival-v1</code>, store <code>journal</code>,
+    same key). Both live inside the SEB browser profile under <code>%LOCALAPPDATA%\SafeExamBrowser\</code>,
+    scoped to this exact origin (<code id="origin"></code>), and are erased by:
     <em>Clear browser session when starting an exam or starting SEB</em>,
     <em>Clear browser session when ending an exam or terminating SEB</em>,
     <em>Delete cache when re-configuring or terminating SEB</em> (with session clearing on),
     <em>removeLocalStorage = true</em>, or deleting <code>%LOCALAPPDATA%\SafeExamBrowser\</code>.
   </p>
   <p>
-    1. Click <strong>Write known entries</strong>. 2. Close SEB (or kill <code>SafeExamBrowser.exe</code>,
-    or cut power) and reopen this exact URL in SEB. 3. Click <strong>Inspect what survived</strong> and
-    record the exact output below.
+    1. Click <strong>Write known entries</strong> and note the write-completion timestamps.
+    2. Wait the chosen delay, then interrupt SEB (close SEB, kill all SEB processes, or hard power-off)
+       and reopen this exact URL in SEB.
+    3. Enter the observed delay between write and interruption (if measured), then click
+       <strong>Inspect what survived</strong> and record the exact output for both backends.
   </p>
   <button id="write" type="button">Write known entries</button>
   <button id="inspect" type="button">Inspect what survived</button>
+  <button id="reset" type="button">Reset probe entries</button>
+  <label>Observed delay between Write and interruption (seconds, optional):
+    <input id="delay" type="number" min="0" step="0.1" placeholder="e.g. 5">
+  </label>
+  <p id="elapsed">Elapsed since write: not written yet.</p>
   <pre id="survival-report">No check run yet.</pre>
 
-  <script>
-    const SITTING = '00000000-0000-4000-8000-000000000001';
-    const TOKEN = '44444444-4444-4444-8444-444444444444';
-    const KEY = 'apex.journal.v1.' + SITTING;
-    const Q1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
-    const Q2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
-    const NOW = new Date().toISOString();
-    document.getElementById('storage-key').textContent = KEY;
+  <script type="module">
+    import {
+      PROBE_STORAGE_KEY, PROBE_DB_NAME, PROBE_STORE, PROBE_CLIENT_TOKEN,
+      makeProbeSnapshot, writeLocalProbe, writeIndexedDBStrictProbe,
+      readLocalProbe, readIndexedDBStrictProbe,
+    } from '/seb-probe.js';
+
+    document.getElementById('storage-key').textContent = PROBE_STORAGE_KEY;
     document.getElementById('origin').textContent = location.origin;
 
     function set(id, ok, text) {
@@ -64,16 +75,22 @@
     set('https', window.isSecureContext, window.isSecureContext ? 'pass' : 'fail: camera requires HTTPS with a trusted certificate');
 
     // SEB sends X-SafeExamBrowser-ConfigKeyHash = SHA256(requestURL + Config Key)
-    // automatically when sendBrowserExamKey = true. SEB 3.4+ Windows also exposes
-    // the same URL-hashed value as SafeExamBrowser.security.configKey (JS API).
+    // automatically when sendBrowserExamKey = true. SEB 3.3.2+ Windows also exposes
+    // the same URL-hashed value via SafeExamBrowser.security.configKey (JS API);
+    // that value is hashed with the PAGE URL, so the page declares it explicitly.
+    const pageURL = location.href.split('#')[0];
     const jsKey = window.SafeExamBrowser && window.SafeExamBrowser.security
       ? window.SafeExamBrowser.security.configKey : '';
-    const headers = jsKey ? { 'X-Apex-SEB-Config-Key': jsKey } : {};
+    const headers = jsKey ? {
+      'X-Apex-SEB-Config-Key': jsKey,
+      'X-Apex-SEB-Page-URL': pageURL,
+    } : {};
     fetch('/api/v1/seb-check', { headers })
-      .then((r) => r.json())
-      .then((data) => set('config-key', data.config_key_verified && data.config_key_required,
+      .then(async (r) => ({ ok: r.ok, data: await r.json() }))
+      .then(({ ok, data }) => set('config-key', ok && data.config_key_verified && data.config_key_required,
         data.config_key_required
-          ? (data.config_key_verified ? 'pass: X-SafeExamBrowser-ConfigKeyHash matches pinned Config Key' : 'fail: wrong or missing Config Key')
+          ? (ok ? 'pass: Config Key verified against ' + (jsKey ? 'page URL via JS API' : 'request URL via HTTP header')
+                : 'fail: wrong or missing Config Key (' + pageURL + ')')
           : 'NOT ENFORCED (development mode)'))
       .catch(() => set('config-key', false, 'fail: edge unreachable'));
 
@@ -92,19 +109,36 @@
     })();
 
     const reportEl = document.getElementById('survival-report');
-    document.getElementById('write').addEventListener('click', () => {
-      const snapshot = {
-        sitting_id: SITTING,
-        client_token: TOKEN,
-        epoch: 1,
-        ack_seq: 1,
-        operations: [
-          { sitting_id: SITTING, epoch: 1, seq: 1, question_id: Q1, value: 'SEB-SURVIVAL-Q1', client_time: NOW },
-          { sitting_id: SITTING, epoch: 1, seq: 2, question_id: Q2, value: 'SEB-SURVIVAL-Q2', client_time: NOW },
-        ],
-      };
-      localStorage.setItem(KEY, JSON.stringify(snapshot));
-      reportEl.textContent = 'WROTE key=' + KEY + '\n' + JSON.stringify({
+    const elapsedEl = document.getElementById('elapsed');
+    const delayEl = document.getElementById('delay');
+    let lastWriteMs = null;
+    let lastWriteSummary = '';
+
+    function updateElapsed() {
+      if (lastWriteMs === null) {
+        elapsedEl.textContent = 'Elapsed since write: not written yet.';
+        return;
+      }
+      elapsedEl.textContent = 'Elapsed since write completion: ' +
+        ((Date.now() - lastWriteMs) / 1000).toFixed(1) + ' s' +
+        (lastWriteSummary ? ' (' + lastWriteSummary + ')' : '') +
+        '. Interrupt now, then reopen and click Inspect what survived.';
+    }
+
+    document.getElementById('write').addEventListener('click', async () => {
+      const snapshot = makeProbeSnapshot();
+      const local = writeLocalProbe(localStorage, PROBE_STORAGE_KEY, snapshot);
+      let idb;
+      try {
+        idb = await writeIndexedDBStrictProbe(window.indexedDB, PROBE_STORAGE_KEY, snapshot);
+      } catch (err) {
+        idb = { backend: 'indexedDB-strict', error: String(err) };
+      }
+      lastWriteMs = Date.now();
+      lastWriteSummary = 'localStorage ' + local.write_duration_ms + ' ms, IndexedDB ' +
+        (idb.error ? 'failed' : idb.write_duration_ms + ' ms, durability=' + idb.durability);
+      updateElapsed();
+      reportEl.textContent = 'WROTE key=' + PROBE_STORAGE_KEY + '\n' + JSON.stringify({
         origin: location.origin,
         client_token: snapshot.client_token,
         epoch: snapshot.epoch,
@@ -112,36 +146,50 @@
         operations: snapshot.operations.map((o) => `${o.seq}:${o.question_id}=${o.value}`),
         expected_next_seq: 3,
         expected_pending: [2],
+        localStorage: local,
+        indexedDB_strict: idb,
       }, null, 2);
     });
 
-    document.getElementById('inspect').addEventListener('click', () => {
-      const raw = localStorage.getItem(KEY);
-      if (!raw) {
-        reportEl.textContent = 'NOTHING SURVIVED for key=' + KEY + ' on origin=' + location.origin +
-          '\nclient_token=<missing> epoch=<missing> ack_seq=<missing> operations=[] next_seq=1' +
-          '\nCause: SEB cleared its browser session/localStorage, a different origin was used, or the profile was deleted.';
-        return;
-      }
+    document.getElementById('inspect').addEventListener('click', async () => {
+      const inspectedAt = new Date().toISOString();
+      const delay = delayEl.value;
+      const local = readLocalProbe(localStorage, PROBE_STORAGE_KEY, inspectedAt, delay);
+      let idb;
       try {
-        const snap = JSON.parse(raw);
-        const ops = Array.isArray(snap.operations) ? snap.operations : [];
-        const nextSeq = ops.reduce((m, o) => Math.max(m, o.seq || 0), 0) + 1;
-        const pending = ops.filter((o) => o.seq > (snap.ack_seq || 0)).map((o) => o.seq);
-        reportEl.textContent = 'SURVIVED key=' + KEY + '\n' + JSON.stringify({
-          origin: location.origin,
-          sitting_id: snap.sitting_id,
-          client_token: snap.client_token || '<missing>',
-          epoch: snap.epoch,
-          ack_seq: snap.ack_seq,
-          next_seq: nextSeq,
-          pending_seqs: pending,
-          operations: ops.map((o) => `${o.seq}:${o.question_id}=${o.value}`),
-        }, null, 2);
+        idb = await readIndexedDBStrictProbe(window.indexedDB, PROBE_STORAGE_KEY, inspectedAt, delay);
       } catch (err) {
-        reportEl.textContent = 'UNREADABLE entry for key=' + KEY + ': ' + String(err);
+        idb = { backend: 'indexedDB-strict', status: 'UNREADABLE', error: String(err) };
       }
+      reportEl.textContent = 'INSPECTED key=' + PROBE_STORAGE_KEY + '\n' + JSON.stringify({
+        origin: location.origin,
+        localStorage: local,
+        indexedDB_strict: idb,
+      }, null, 2);
     });
+
+    document.getElementById('reset').addEventListener('click', async () => {
+      localStorage.removeItem(PROBE_STORAGE_KEY);
+      await new Promise((resolve) => {
+        const req = indexedDB.open(PROBE_DB_NAME, 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(PROBE_STORE)) { db.close(); resolve(); return; }
+          const tx = db.transaction(PROBE_STORE, 'readwrite', { durability: 'strict' });
+          tx.objectStore(PROBE_STORE).delete(PROBE_STORAGE_KEY);
+          tx.oncomplete = () => { db.close(); resolve(); };
+          tx.onerror = () => { db.close(); resolve(); };
+        };
+        req.onerror = () => resolve();
+      });
+      lastWriteMs = null;
+      lastWriteSummary = '';
+      updateElapsed();
+      reportEl.textContent = 'Cleared both probe entries for key=' + PROBE_STORAGE_KEY;
+    });
+
+    updateElapsed();
+    setInterval(updateElapsed, 250);
   </script>
 </body>
 </html>

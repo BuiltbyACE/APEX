@@ -1,6 +1,6 @@
 # Apex
 
-Examination and integrity platform foundation per `Examination-Platform-Architecture (1).md` v0.2 (§23 current scope).
+Examination and integrity platform foundation per `docs/architecture/Examination-Platform-Architecture (1).md` v0.2 (§23 current scope).
 
 **Stopped at the §23 boundary.** No pilot features (authoring, sittings, dashboard, results, framing contracts, Python camera prototype) are implemented yet. Synthetic data only; no real student data.
 
@@ -10,8 +10,8 @@ Examination and integrity platform foundation per `Examination-Platform-Architec
 - `contracts/fixtures/v1/` — shared valid/invalid message cases and canonical answer hash vectors.
 - `contracts/README.md` — canonical answer hash v1 and dedup keys.
 - `backend/` — Go edge service, stub central receiver, SQLite durability core and automated failure harness.
-- `apps/candidate-web/` — TypeScript shared validation, canonical hash, durable journal and client token, SEB early-check page.
-- `docs/architecture/foundation.md`, `docs/decisions/`, `docs/privacy/checklist.md`, `docs/testing/`.
+- `apps/candidate-web/` — TypeScript shared validation, canonical hash, durable journal and client token, SEB early-check page (`seb-check.html`) and browser survival probe (`seb-probe.js`).
+- `docs/architecture/Examination-Platform-Architecture (1).md` (v0.2 architecture), `docs/architecture/foundation.md`, `docs/decisions/`, `docs/privacy/checklist.md`, `docs/testing/`.
 
 ## Run tests
 
@@ -36,7 +36,9 @@ go run ./cmd/edge -staff-token test-staff-token `
   -seb-config-key <config-key-digest> -db data/edge.sqlite
 ```
 
-Use `-tls-cert` / `-tls-key` for HTTPS in real SEB, with `-seb-config-key` set to the 64-character Config Key from SEB Config Tool. Edge checks the real SEB header `X-SafeExamBrowser-ConfigKeyHash = SHA256(requestURL + Config Key)` (or the SEB JS API value in `X-Apex-SEB-Config-Key`). Private keys and `.seb` configs must stay outside this repository. Full Windows laptop certificate + SEB setup and the journal/token survival check are in `docs/testing/seb-early-check.md`; automated survival reports run with `npm test` in `apps/candidate-web` (`test/seb-survival.test.ts`).
+Use `-tls-cert` / `-tls-key` for HTTPS in real SEB, with `-seb-config-key` set to the 64-character Config Key from SEB Config Tool. Edge checks the real SEB header `X-SafeExamBrowser-ConfigKeyHash = SHA256(requestURL + Config Key)`, or the SEB JS API value `X-Apex-SEB-Config-Key` verified against the declared `X-Apex-SEB-Page-URL` (same-origin). Private keys and `.seb` configs must stay outside this repository. Full Windows laptop certificate + SEB setup, kiosk-mode kill/hard power-off instructions, and the localStorage vs IndexedDB strict survival check are in `docs/testing/seb-early-check.md`; automated reports run with `npm test` in `apps/candidate-web` (`test/seb-survival.test.ts`, `test/seb-probe.test.ts`).
+
+`npm audit` reports 3 dev-only vulnerabilities (`vitest`, `@vitest/mocker`, `tinypool`; 2 critical, 1 moderate). None ship to the candidate page. No upgrades were applied; proposed fix is `vitest@5.1.2` (semver-major devDependency) when approved. See `docs/testing/npm-audit.md`.
 
 ## Not yet done / blocking
 

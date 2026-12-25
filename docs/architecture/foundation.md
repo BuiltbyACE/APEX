@@ -1,6 +1,6 @@
 # Apex durability foundation
 
-Scope: §23 current scope of `Examination-Platform-Architecture (1).md` v0.2. This milestone delivers wire contracts tested in Go and TypeScript, the durability core with an automated failure harness, the edge-to-central transactional outbox against a stub central, and the protocol/page for an early check in real SEB over HTTPS. It stops before pilot features (authoring, sittings, dashboard, results, framing contracts, camera prototype).
+Scope: §23 current scope of `docs/architecture/Examination-Platform-Architecture (1).md` v0.2. This milestone delivers wire contracts tested in Go and TypeScript, the durability core with an automated failure harness, the edge-to-central transactional outbox against a stub central, and the protocol/page for an early check in real SEB over HTTPS. It stops before pilot features (authoring, sittings, dashboard, results, framing contracts, camera prototype).
 
 ## Components
 
@@ -15,7 +15,7 @@ Scope: §23 current scope of `Examination-Platform-Architecture (1).md` v0.2. Th
 | `backend/internal/edge` | Lab HTTP API, pinned SEB Config Key check, staff-token check, outbox sender. |
 | `backend/internal/central` | Stub central receiver: dedup by item key, conflict quarantine, central-computed answer hashes, commit before ack. |
 | `backend/cmd/edge`, `backend/cmd/central` | Binaries; edge supports HTTPS via `-tls-cert`/`-tls-key`. |
-| `apps/candidate-web` | Shared schema validation, canonical hash, durable journal and client token (in `localStorage` key `apex.journal.v1.<sitting_id>`), resume/retry/send/submit client, SEB early-check page with survival probe. |
+| `apps/candidate-web` | Shared schema validation, canonical hash, durable journal and client token (in `localStorage` key `apex.journal.v1.<sitting_id>`), resume/retry/send/submit client, SEB early-check page (`seb-check.html`) with shared probe module (`seb-probe.js`) testing both `localStorage` and IndexedDB `durability: 'strict'`. |
 | `backend/tests` | Automated failure harness over real HTTP servers and SQLite (see `docs/testing/failure-harness.md`). |
 
 ## Durability rules
@@ -23,7 +23,7 @@ Scope: §23 current scope of `Examination-Platform-Architecture (1).md` v0.2. Th
 - **Full-value answer operations** (ADR 005): each operation carries `sitting_id`, `epoch`, `seq`, `question_id`, full `value`, UTC `client_time`. No deltas.
 - **Monotonic `seq`** (ADR 012): `seq` increases by one per operation and never resets on epoch bump. On restart the client asks `/api/v1/sittings/{id}` for `highest_committed_seq`, replays journal entries above it, and numbers new operations after `max(server highest_committed_seq, local journal max seq) + 1`.
 - **Operation key** `(sitting_id, epoch, seq)`: identical replay ignored; same key with different content is rejected, quarantined, logged and never overwritten.
-- **Same-client proof**: the client token is issued by `/api/v1/sittings/authenticate` and persisted with the journal in SEB browser `localStorage` under `apex.journal.v1.<sitting_id>` (scoped to origin, stored under `%LOCALAPPDATA%\SafeExamBrowser\`). If it survives restart, work continues in the same epoch. If SEB storage is cleared and the client returns with an unrecognized token, the server returns `TRANSFER_REQUIRED`; a new epoch and client token require invigilator approval (`POST /api/v1/sittings/{id}/transfer`). The old client's writes are quarantined. SEB settings that clear browser session/localStorage erase the token and journal (see `docs/testing/seb-early-check.md` §7).
+- **Same-client proof**: the client token is issued by `/api/v1/sittings/authenticate` and persisted with the journal in SEB browser `localStorage` under `apex.journal.v1.<sitting_id>` (scoped to origin, stored under `%LOCALAPPDATA%\SafeExamBrowser\`). If it survives restart, work continues in the same epoch. If SEB storage is cleared and the client returns with an unrecognized token, the server returns `TRANSFER_REQUIRED`; a new epoch and client token require invigilator approval (`POST /api/v1/sittings/{id}/transfer`). The old client's writes are quarantined. SEB settings that clear browser session/localStorage erase the token and journal (see `docs/testing/seb-early-check.md` §8). `localStorage` gives a synchronous `setItem` commit without an `fsync` guarantee; IndexedDB `durability: 'strict'` (awaited `transaction.oncomplete`) is the candidate replacement if real SEB hard power-off tests show recent `localStorage` writes are lost.
 - **Commit before ack**: domain rows and outbox rows commit in one SQLite transaction before `AnswerAck`, `Receipt` or `EventAck` is returned. `Saved` appears only after `ack_seq >=` the highest local journal seq and `status == ACCEPTED`. Edge or internet failure shows `Not saved yet` or `Not yet received`, never `Saved`.
 - **Submit**: requires `ack_seq >= final_seq`, computes canonical answer hash v1 from committed operations, writes the receipt in the same transaction as the outbox entry, and is idempotent by `submission_id`/`sitting_id`.
 - **Events**: dedup by `event_id`, ignoring the server-owned `received_at`. Unknown schema versions and conflicting payloads are quarantined with `unknown_schema_version` / `content_conflict`; no `violation` category exists.
@@ -33,7 +33,7 @@ Scope: §23 current scope of `Examination-Platform-Architecture (1).md` v0.2. Th
 
 - `/api/v1/sittings/authenticate` maps a one-time sitting code to the durable client token; real identity and exam package signing come later.
 - `X-Staff-Token` stands in for invigilator/operator approval.
-- SEB Config Key verification (`-seb-config-key`) follows SEB's specification: the server expects `X-SafeExamBrowser-ConfigKeyHash = SHA256(absolute request URL without fragment + Config Key)` (or the same URL-hashed value from SEB 3.4+ JS API `SafeExamBrowser.security.configKey` forwarded in `X-Apex-SEB-Config-Key`), compared in constant time. No user-agent string is accepted.
+- SEB Config Key verification (`-seb-config-key`) follows SEB's specification: the server expects `X-SafeExamBrowser-ConfigKeyHash = SHA256(absolute request URL without fragment + Config Key)` (compared in constant time). For SEB 3.3.2+ Windows JS API `SafeExamBrowser.security.configKey`, the page forwards the value in `X-Apex-SEB-Config-Key` together with the exact page URL it was calculated from in `X-Apex-SEB-Page-URL`; the edge verifies `SHA256(declared page URL without fragment + Config Key)` and requires the declared URL to be same-origin with the API request. No user-agent string is accepted.
 - Central is a stub receiver with inspect endpoint; it does not implement result transfer or Mnara staging.
 - Answer hash v1 is specified in `contracts/README.md` (ADR 011).
 - Synthetic data only. Privacy gates in `docs/privacy/checklist.md` block student data and the dry run.

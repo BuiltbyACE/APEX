@@ -532,10 +532,15 @@ func TestConfigKeyAndStaffAuthorization(t *testing.T) {
 		nil); status != http.StatusOK {
 		t.Fatalf("correct Config Key returned %d: %s", status, string(resp))
 	}
-	// SEB 3.4+ Windows JS API fallback: SafeExamBrowser.security.configKey.
+	// SEB 3.3.2+ Windows JS API fallback: SafeExamBrowser.security.configKey is
+	// hashed with the PAGE URL, not the API request URL.
 	checkURL := h.edgeURL() + "/api/v1/seb-check"
+	pageURL := h.edgeURL() + "/seb-check"
 	if status, resp := h.do(http.MethodGet, checkURL, nil,
-		map[string]string{"X-Apex-SEB-Config-Key": edge.ConfigKeyHash(checkURL, sebConfigKey)}); status != http.StatusOK {
+		map[string]string{
+			"X-Apex-SEB-Config-Key": edge.ConfigKeyHash(pageURL, sebConfigKey),
+			"X-Apex-SEB-Page-URL":   pageURL,
+		}); status != http.StatusOK {
 		t.Fatalf("JS API Config Key fallback returned %d: %s", status, string(resp))
 	}
 	transferReq := contracts.TransferRequest{
@@ -548,6 +553,143 @@ func TestConfigKeyAndStaffAuthorization(t *testing.T) {
 	if status, resp := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/transfer",
 		transferReq, h.staffHeaders()); status != http.StatusOK {
 		t.Fatalf("transfer with staff token returned %d: %s", status, string(resp))
+	}
+}
+
+// Proves the SEB JS API Config Key value is verified against the exact page URL
+// it was calculated from, using an independent SHA-256 vector (computed with
+// Node crypto) as well as live edge requests.
+func TestJSAPIConfigKeyVerifiedAgainstPageURL(t *testing.T) {
+	const pinnedKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const vectorURL = "https://localhost:8443/seb-check?session=1"
+	const vectorHash = "895908188e3e25b71d63f1ff0275b0dc4847bbdf33dc2370b8b41170ae3be90a"
+
+	// Independent vector: SHA256("https://localhost:8443/seb-check?session=1" + pinnedKey).
+	if got := edge.ConfigKeyHash(vectorURL, pinnedKey); got != vectorHash {
+		t.Fatalf("ConfigKeyHash vector mismatch: got %s want %s", got, vectorHash)
+	}
+
+	h := newHarness(t, pinnedKey)
+	apiURL := h.edgeURL() + "/api/v1/seb-check"
+	pageURL := h.edgeURL() + "/seb-check?session=1"
+	pageHash := edge.ConfigKeyHash(pageURL, pinnedKey)
+
+	cases := []struct {
+		name     string
+		headers  map[string]string
+		wantCode int
+	}{
+		{
+			name: "JS API key matches declared page URL",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": pageHash,
+				"X-Apex-SEB-Page-URL":   pageURL,
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name: "fragment on declared page URL is removed before hashing",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": pageHash,
+				"X-Apex-SEB-Page-URL":   pageURL + "#question-1",
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name: "same JS API key with different query in page URL is rejected",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": pageHash,
+				"X-Apex-SEB-Page-URL":   h.edgeURL() + "/seb-check?session=2",
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "same JS API key with different path in page URL is rejected",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": pageHash,
+				"X-Apex-SEB-Page-URL":   h.edgeURL() + "/other-page?session=1",
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "hash computed for the API request URL instead of page URL is rejected",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": edge.ConfigKeyHash(apiURL, pinnedKey),
+				"X-Apex-SEB-Page-URL":   pageURL,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "correct hash for a different origin is rejected (same-origin binding)",
+			headers: func() map[string]string {
+				foreign := "https://foreign.example:8443/seb-check?session=1"
+				return map[string]string{
+					"X-Apex-SEB-Config-Key": edge.ConfigKeyHash(foreign, pinnedKey),
+					"X-Apex-SEB-Page-URL":   foreign,
+				}
+			}(),
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "JS API key without declared page URL is rejected",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": pageHash,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "JS API key computed with a different Config Key is rejected",
+			headers: map[string]string{
+				"X-Apex-SEB-Config-Key": edge.ConfigKeyHash(pageURL, "wrong-config-key"),
+				"X-Apex-SEB-Page-URL":   pageURL,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "standard SEB HTTP request-URL header still accepted",
+			headers: map[string]string{
+				"X-SafeExamBrowser-ConfigKeyHash": edge.ConfigKeyHash(apiURL, pinnedKey),
+			},
+			wantCode: http.StatusOK,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, resp := h.do(http.MethodGet, apiURL, nil, tc.headers)
+			if status != tc.wantCode {
+				t.Fatalf("status=%d want=%d body=%s", status, tc.wantCode, string(resp))
+			}
+			if tc.wantCode == http.StatusOK {
+				var payload struct {
+					ConfigKeyVerified bool `json:"config_key_verified"`
+				}
+				if err := json.Unmarshal(resp, &payload); err != nil || !payload.ConfigKeyVerified {
+					t.Fatalf("expected config_key_verified=true: %s (%v)", string(resp), err)
+				}
+			}
+		})
+	}
+}
+
+func TestSEBCheckPageServesProbeModule(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	pageURL := h.edgeURL() + "/seb-check"
+	moduleURL := h.edgeURL() + "/seb-probe.js"
+
+	if status, body := h.do(http.MethodGet, pageURL, nil, nil); status != http.StatusOK ||
+		!strings.Contains(string(body), "import {") {
+		t.Fatalf("seb-check page status=%d body=%s", status, string(body))
+	}
+	status, body := h.do(http.MethodGet, moduleURL, nil, nil)
+	if status != http.StatusOK || !strings.Contains(string(body), "durability: 'strict'") {
+		t.Fatalf("seb-probe.js status=%d body=%s", status, string(body))
+	}
+	// Both check endpoints enforce the Config Key.
+	for _, u := range []string{pageURL, moduleURL} {
+		if s, _ := h.do(http.MethodGet, u, nil,
+			map[string]string{"X-SafeExamBrowser-ConfigKeyHash": "wrong"}); s != http.StatusForbidden {
+			t.Fatalf("missing/wrong Config Key on %s returned %d, want 403", u, s)
+		}
 	}
 }
 
