@@ -7,9 +7,9 @@
 Use this wording consistently in the parent notice, child notice and staff briefing:
 
 - The pilot is a **non-graded mock assessment** in a supervised school computer laboratory. Mock results are isolated from production report cards.
-- Candidates answer on a locked-down lab computer using Safe Exam Browser. Answers are saved locally and on the school's local edge server, then synchronized to the central platform when connectivity returns.
+- Candidates answer on a supervised lab computer using the school-approved locked-down configuration (Safe Exam Browser only if installation and trusted CA permission are granted; that permission is OPEN). Answers are saved locally and on the school's local edge server, then synchronized to the central platform when connectivity returns.
 - **No candidate images are saved or transmitted** in Pilot 1. There is no continuous audio or video recording.
-- A camera permission check may be run on the early-check page; it opens the camera only to verify permission and immediately stops the stream without capturing frames.
+- A camera permission check may be run on the early-check page; it opens the camera only to verify permission and immediately stops the stream without capturing frames. Camera availability, webcam counts and the no-camera arrangement remain OPEN until confirmed by the school.
 - A technical failure (camera disconnect, network outage, device failure) is recorded as a technical event. It is **not** treated as misconduct and never blocks a candidate from answering or submitting.
 - Humans make all integrity decisions; automated signals do not declare misconduct.
 
@@ -62,5 +62,7 @@ Use this wording consistently in the parent notice, child notice and staff brief
 | 8. Publish access, correction and deletion request process with named contact | School / DPO | OPEN |
 | 9. Publish incident contact, escalation path and breach notification procedure | School / DPO | OPEN |
 | 10. Sign off that Pilot 1 saves no images/recording (ADR 007) and monitoring never makes misconduct decisions (ADR 009) | Technical lead + invigilators | OPEN |
+
+Reviewer questions and blank sign-off fields for all 10 checklist rows are in `docs/privacy/review-pack.md`.
 
 **Hard stop:** do not load names, rosters, student images or real exam content, and do not run the dry run with student volunteers, until every row in `docs/privacy/checklist.md` is closed and signed off.

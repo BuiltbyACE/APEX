@@ -23,6 +23,6 @@ This milestone uses synthetic identifiers and synthetic answer values only. No n
 
 Items 1, 2 and 4 are legal/process tasks that run in parallel with the durability build. Any design change they require (for example different consent capture, retention deletion tooling, or excluding an event category) is part of the build before pilot features start.
 
-Starting drafts (not sent, not legally approved): `docs/privacy/consent-process.md` (plain-language baseline, parent/guardian notice and child assent, process steps) and `docs/outreach/mnara-survey.md` (§27 infrastructure and consent questions for Mnara). Sending either requires the Mnara/school contact channel and legal review.
+Starting drafts (not sent, not legally approved): `docs/privacy/consent-process.md` (plain-language baseline, parent/guardian notice and child assent, process steps), `docs/privacy/review-pack.md` (reviewer questions and blank sign-off fields), and `docs/outreach/mnara-survey.md` / `docs/outreach/mnara-survey-email.txt` (§27 infrastructure and consent questions for Mnara). Sending or issuing any of them requires the Mnara/school contact channel and legal review.
 
 **Hard stop:** do not load names, rosters, student images or real exam content, and do not run the dry run with student volunteers, until every row above is closed and signed off.
