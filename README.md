@@ -253,7 +253,7 @@ go run ./cmd/edge -staff-token test-staff-token `
 
 Use `-tls-cert` / `-tls-key` for HTTPS in real SEB, with `-seb-config-key` set to the 64-character Config Key from SEB Config Tool. Private keys and `.seb` configs must stay outside this repository. Full Windows laptop certificate + SEB setup, kiosk-mode kill/hard power-off instructions, and the localStorage vs IndexedDB strict survival check are in `docs/testing/seb-early-check.md`; automated survival reports run with `npm test` in `apps/candidate-web` (`test/seb-survival.test.ts`, `test/seb-probe.test.ts`).
 
-`npm audit` reports 3 dev-only vulnerabilities (`vitest`, `@vitest/mocker`, `tinypool`; 2 critical, 1 moderate). None ship to the candidate page. No upgrades were applied; proposed fix is `vitest@5.1.2` (semver-major devDependency) when approved. See `docs/testing/npm-audit.md`.
+`npm audit` reports 0 vulnerabilities after upgrading the devDependency `vitest` to `5.1.2` (previously 3 dev-only advisories in `vitest`, `@vitest/mocker`, `tinypool`; none shipped to the candidate page). See `docs/testing/npm-audit.md`.
 
 ### Validation still required
 
