@@ -66,6 +66,8 @@ It is being developed as a standalone system that can integrate with existing St
 | Investigation and evidence management | Not built |
 | Home examination mode | Future milestone |
 
+Full item-by-item checklist from the foundation through Pilot 1 and later milestones — marking done, partial, stub, simulated-only, gated/deferred and external items: [`docs/project-checklist.md`](docs/project-checklist.md).
+
 **Scope:** the current milestone stops at §23 of `docs/architecture/Examination-Platform-Architecture (1).md` v0.2. Synthetic data only; no real student data.
 
 **Important:** Passing automated tests does not establish that APEX has passed physical hardware tests or is ready for live examinations.
