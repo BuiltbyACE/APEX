@@ -15,6 +15,7 @@
     code, pre { background: #f2f4f6; padding: 0.1rem 0.3rem; border-radius: 3px; }
     pre { padding: 0.7rem; overflow-x: auto; }
     button { font: inherit; margin: 0.3rem 0.5rem 0.3rem 0; padding: 0.4rem 0.8rem; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     label { display: block; margin: 0.8rem 0; }
     input { font: inherit; padding: 0.3rem; width: 7rem; }
   </style>
@@ -48,9 +49,10 @@
     3. Enter the observed delay between write and interruption (if measured), then click
        <strong>Inspect what survived</strong> and record the exact output for both backends.
   </p>
-  <button id="write" type="button">Write known entries</button>
-  <button id="inspect" type="button">Inspect what survived</button>
-  <button id="reset" type="button">Reset probe entries</button>
+  <p id="probe-status">Loading probe…</p>
+  <button id="write" type="button" disabled>Write known entries</button>
+  <button id="inspect" type="button" disabled>Inspect what survived</button>
+  <button id="reset" type="button" disabled>Reset probe entries</button>
   <label>Observed delay between Write and interruption (seconds, optional):
     <input id="delay" type="number" min="0" step="0.1" placeholder="e.g. 5">
   </label>
@@ -59,7 +61,7 @@
 
   <script type="module">
     import {
-      PROBE_STORAGE_KEY, PROBE_DB_NAME, PROBE_STORE, PROBE_CLIENT_TOKEN,
+      PROBE_STORAGE_KEY, PROBE_DB_NAME, PROBE_DB_VERSION, PROBE_STORE, PROBE_CLIENT_TOKEN,
       makeProbeSnapshot, writeLocalProbe, writeIndexedDBStrictProbe,
       readLocalProbe, readIndexedDBStrictProbe,
     } from '/seb-probe.js';
@@ -171,7 +173,7 @@
     document.getElementById('reset').addEventListener('click', async () => {
       localStorage.removeItem(PROBE_STORAGE_KEY);
       await new Promise((resolve) => {
-        const req = indexedDB.open(PROBE_DB_NAME, 1);
+        const req = indexedDB.open(PROBE_DB_NAME, PROBE_DB_VERSION);
         req.onsuccess = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains(PROBE_STORE)) { db.close(); resolve(); return; }
@@ -188,6 +190,10 @@
       reportEl.textContent = 'Cleared both probe entries for key=' + PROBE_STORAGE_KEY;
     });
 
+    // Enable controls only after every listener is attached, so an operator or
+    // automated check cannot click before the ES module has finished loading.
+    for (const id of ['write', 'inspect', 'reset']) document.getElementById(id).disabled = false;
+    document.getElementById('probe-status').textContent = 'Probe ready';
     updateElapsed();
     setInterval(updateElapsed, 250);
   </script>

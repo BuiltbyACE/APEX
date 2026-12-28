@@ -23,12 +23,13 @@ class FakeIDBFactory implements ProbeIDBFactory {
   readonly stores = new Map<string, Map<string, unknown>>();
   readonly durabilityRequests: Array<string | undefined> = [];
   readonly effectiveDurability: Array<string | undefined> = [];
+  upgradeEvents = 0;
   closed = 0;
 
   private req<T>(value?: T, error?: unknown): ProbeIDBRequest<T> {
     const r: ProbeIDBRequest<T> = {
       result: value as T, error,
-      onsuccess: null, onerror: null,
+      onsuccess: null, onerror: null, onupgradeneeded: null,
     };
     queueMicrotask(() => {
       if (error) r.onerror?.(); else r.onsuccess?.();
@@ -43,9 +44,13 @@ class FakeIDBFactory implements ProbeIDBFactory {
   }
 
   open(_name: string, _version?: number): ProbeIDBRequest<ProbeIDBDatabase> {
+    let inUpgrade = false;
     const db: ProbeIDBDatabase = {
       objectStoreNames: { contains: (name) => this.stores.has(name) },
-      createObjectStore: (name) => { this.store(name); },
+      createObjectStore: (name) => {
+        if (!inUpgrade) throw new Error('InvalidStateError: createObjectStore requires a versionchange transaction');
+        this.store(name);
+      },
       close: () => { this.closed++; },
       transaction: (storeName, mode, options) => {
         this.durabilityRequests.push(options?.durability);
@@ -66,7 +71,17 @@ class FakeIDBFactory implements ProbeIDBFactory {
         return tx;
       },
     };
-    return this.req(db);
+    const req = this.req(db);
+    if (!this.stores.has('journal')) {
+      const onsuccess = req.onsuccess;
+      this.upgradeEvents++;
+      req.onsuccess = () => {
+        inUpgrade = true;
+        try { req.onupgradeneeded?.(); } finally { inUpgrade = false; }
+        onsuccess?.();
+      };
+    }
+    return req;
   }
 }
 
@@ -103,6 +118,7 @@ describe('SEB survival probe: localStorage vs IndexedDB strict durability', () =
     expect(w.durability).toBe('strict');
     expect(idb.durabilityRequests).toContain('strict');
     expect(idb.effectiveDurability).toContain('strict');
+    expect(idb.upgradeEvents).toBe(1);
     expect(idb.closed).toBe(1);
 
     const report = await readIndexedDBStrictProbe(idb, PROBE_STORAGE_KEY, INSPECTED_AT, '2.5');

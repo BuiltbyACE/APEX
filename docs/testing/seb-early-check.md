@@ -165,30 +165,45 @@ Kiosk mode blocks Task Manager, PowerShell, Cmd and Alt-Tab, so do **not** try t
 
 After all SEB processes are gone, reopen `apex-check.seb` on the candidate laptop and click **Inspect what survived**. No SEB exit/cleanup handler ran.
 
-### 7c. Hard power-off (the real Q1 test, under kiosk mode)
+### 7c. Hard power-off (the real Q1 test, under kiosk mode) — repeat at the shortest delay
 
 **Do not** use Start → Shut down, `shutdown /s`, `Stop-Process`, or closing the lid — those allow Windows and SEB to flush caches and run exit handlers. With SEB running in kiosk mode and the probe entries written:
 
-1. Press and **hold the physical power button for 10–15 seconds** until the laptop powers off completely (indicators/fan stop). If the battery is removable and authorized, pulling the battery is an equivalent hard cut.
-2. Wait a few seconds, press power to boot Windows, log in, and reopen `apex-check.seb` at the same origin.
-3. Enter the observed delay and click **Inspect what survived** for both backends.
+1. Click **Write known entries** and wait only for the write summary to appear. Cut power **immediately** — the shortest delay you can actually measure (target ≤ 1 s). Note `written_at` and the exact elapsed seconds from write completion to power-off (use the live timer and a phone stopwatch); this is the `recorded_delay_ms` to type into **Inspect what survived** after reboot.
+2. Press and **hold the physical power button for 10–15 seconds** until the laptop powers off completely (indicators/fan stop). If the battery is removable and authorized, pulling the battery is an equivalent hard cut.
+3. Wait a few seconds, press power to boot Windows, log in, and reopen `apex-check.seb` at the same origin. Enter the observed delay and click **Inspect what survived**; record exact survival for **both** backends.
+4. **Repeat at least 6 consecutive hard power-offs at this shortest delay**, rewriting the known entries before each cut. One survival proves little: an intermittent LevelDB/CEF flush lag can pass once and fail the next time. If all 6 pass, do **3 trials at ~2 s and 3 trials at ~5 s** as a minimum sweep. If any trial fails for a backend, record the exact delay and failing fields, mark that backend **FAIL**, and change the runtime/profile or migrate the journal backend before proceeding to pilot features.
 
 This is the only step that tests real hardware disk-flush behavior (Q1, §11/§24).
 
 ### Pass criterion and results tables
 
-**Pass for each row:** `client_token = 44444444-4444-4444-8444-444444444444`, `epoch = 1`, `ack_seq = 1`, operations 1 and 2 with exact values, `next_seq = 3`, `pending_seqs = [2]` — for **both** `localStorage` and `indexedDB-strict`. Any missing or changed field is a **FAIL**; record the delay at which it failed and change the runtime/profile before proceeding to pilot features.
+**Pass for each trial:** `client_token = 44444444-4444-4444-8444-444444444444`, `epoch = 1`, `ack_seq = 1`, operations 1 and 2 with exact values, `next_seq = 3`, `pending_seqs = [2]` — for **both** `localStorage` and `indexedDB-strict`. Any missing or changed field is a **FAIL**; record the delay at which it failed and change the runtime/profile before proceeding to pilot features.
 
-| Interruption | Delay (s) | Backend | client_token | epoch / ack_seq | operations | next_seq / pending | Pass? |
-|---|---|---|---|---|---|---|---|
-| Close SEB | | localStorage | | | | | |
-| Close SEB | | indexedDB-strict | | | | | |
-| Kill all SEB processes | | localStorage | | | | | |
-| Kill all SEB processes | | indexedDB-strict | | | | | |
-| Hard power-off | | localStorage | | | | | |
-| Hard power-off | | indexedDB-strict | | | | | |
+For each interruption, record the **delay between write completion and the cut** (not the total time until inspection) alongside the exact surviving fields for each backend. `approx_write_to_inspection_ms` from the report is an upper bound that includes reboot time; `recorded_delay_ms` is the operator-measured write→interruption delay.
 
-Paste the raw JSON from **Inspect what survived** alongside each row.
+| Interruption | Trial | Delay after write (s) | Backend | client_token | epoch / ack_seq | operations | next_seq / pending | Pass? |
+|---|---|---|---|---|---|---|---|---|
+| Close SEB | 1 | | localStorage | | | | | |
+| Close SEB | 1 | | indexedDB-strict | | | | | |
+| Kill all SEB processes | 1 | | localStorage | | | | | |
+| Kill all SEB processes | 1 | | indexedDB-strict | | | | | |
+| Hard power-off (shortest) | 1 | | localStorage | | | | | |
+| Hard power-off (shortest) | 1 | | indexedDB-strict | | | | | |
+| Hard power-off (shortest) | 2 | | localStorage | | | | | |
+| Hard power-off (shortest) | 2 | | indexedDB-strict | | | | | |
+| Hard power-off (shortest) | 3 | | localStorage | | | | | |
+| Hard power-off (shortest) | 3 | | indexedDB-strict | | | | | |
+| Hard power-off (shortest) | 4 | | localStorage | | | | | |
+| Hard power-off (shortest) | 4 | | indexedDB-strict | | | | | |
+| Hard power-off (shortest) | 5 | | localStorage | | | | | |
+| Hard power-off (shortest) | 5 | | indexedDB-strict | | | | | |
+| Hard power-off (shortest) | 6 | | localStorage | | | | | |
+| Hard power-off (shortest) | 6 | | indexedDB-strict | | | | | |
+| Hard power-off (~2 s) | 7–9 | | localStorage / indexedDB-strict | | | | | |
+| Hard power-off (~5 s) | 10–12 | | localStorage / indexedDB-strict | | | | | |
+
+Paste the raw JSON from **Inspect what survived** for every trial (in the table or a dated log such as `docs/testing/seb-results-YYYYMMDD.md`). A backend passes Q1 only if **every** trial at the tested delays passes.
 
 ## 8. Which SEB settings erase the journal and client token
 
@@ -212,4 +227,4 @@ When storage is cleared, the client cannot prove it is the same client: the edge
 - `backend/tests/durability_test.go::TestSEBCheckPageServesProbeModule`: `/seb-check` and `/seb-probe.js` served and Config Key enforced.
 - `backend/tests/durability_test.go::TestConfigKeyAndStaffAuthorization`: real URL-hashed `X-SafeExamBrowser-ConfigKeyHash` (missing/wrong = 403, correct = 200) and JS API fallback.
 
-**Hardware results remain MISSING** until the table in step 7 is filled in on a real SEB installation.
+**Hardware results remain MISSING** until the table in step 7 is filled in on a real SEB installation. A partial real-Chromium check (clean browser close and repeated forced process kills at 0.25–0.8 s; no SEB, no hardware power cut) and the probe/page bugs it exposed and fixed are recorded in `docs/testing/chromium-partial-check.md`.

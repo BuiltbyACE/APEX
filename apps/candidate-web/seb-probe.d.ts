@@ -53,6 +53,7 @@ export interface ProbeIDBRequest<T> {
   error: unknown;
   onsuccess: (() => void) | null;
   onerror: (() => void) | null;
+  onupgradeneeded: (() => void) | null;
 }
 
 export interface ProbeIDBObjectStore {

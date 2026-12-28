@@ -48,11 +48,13 @@ function openProbeDB(factory) {
   return new Promise((resolve, reject) => {
     const req = factory.open(PROBE_DB_NAME, PROBE_DB_VERSION);
     req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
-    req.onsuccess = () => {
+    // Schema creation must happen inside a versionchange transaction; calling
+    // createObjectStore in onsuccess throws InvalidStateError in real browsers.
+    req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(PROBE_STORE)) db.createObjectStore(PROBE_STORE);
-      resolve(db);
     };
+    req.onsuccess = () => resolve(req.result);
   });
 }
 
