@@ -3,7 +3,9 @@ import type {
   AnswerBatch,
   AnswerOperation,
   AuthenticateResponse,
+  Receipt,
   SittingSyncState,
+  SubmitRequest,
 } from './contracts.js';
 
 export type SaveState = 'SAVED' | 'NOT_SAVED_YET' | 'NOT_YET_RECEIVED' | 'TRANSFER_REQUIRED' | 'CONFLICT_PENDING_REVIEW';
@@ -20,6 +22,9 @@ export interface JournalSnapshot {
   epoch: number;
   ack_seq: number;
   operations: AnswerOperation[];
+  submitted?: boolean;
+  receipt?: Receipt | null;
+  submission_id?: string;
 }
 
 /** localStorage key for a sitting's durable journal (also holds the client token). */
@@ -50,6 +55,8 @@ export class DurableJournal {
     } else {
       this.snapshot = { sitting_id: sittingID, client_token: '', epoch: 1, ack_seq: 0, operations: [] };
     }
+    this.submitted = Boolean(this.snapshot.submitted || this.snapshot.receipt);
+    this.refreshResumeSaveState();
   }
 
   get clientToken(): string { return this.snapshot.client_token; }
@@ -58,6 +65,7 @@ export class DurableJournal {
   get operations(): readonly AnswerOperation[] { return this.snapshot.operations; }
   get saveState(): SaveState { return this.state; }
   get isSubmitted(): boolean { return this.submitted; }
+  get submissionReceipt(): Receipt | null { return this.snapshot.receipt ?? null; }
   get hasClientToken(): boolean { return /^[0-9a-fA-F-]{36}$/.test(this.snapshot.client_token); }
 
   /** Persists the client token returned by the server (same-client proof). */
@@ -70,14 +78,31 @@ export class DurableJournal {
   /**
    * Resume rule: ask server for highest committed seq, replay journal entries
    * above it, and number new operations after the highest of server and journal.
+   * If the server already holds a receipt for this sitting (including a deadline
+   * Finalize), adopt it durably and never replay operations into it.
    */
   resume(state: SittingSyncState): AnswerOperation[] {
     this.snapshot.epoch = state.active_epoch;
     const localMax = this.snapshot.operations.reduce((m, op) => Math.max(m, op.seq), 0);
     this.nextSeq = Math.max(state.highest_committed_seq, localMax) + 1;
     if (state.ack_seq > this.snapshot.ack_seq) this.snapshot.ack_seq = state.ack_seq;
+    if (state.receipt) {
+      this.snapshot.receipt = state.receipt;
+      this.snapshot.submitted = true;
+      this.submitted = true;
+    }
     this.persist();
+    if (this.submitted) {
+      this.state = 'SAVED';
+      return [];
+    }
+    this.refreshResumeSaveState();
     return this.snapshot.operations.filter((op) => op.seq > state.highest_committed_seq);
+  }
+
+  private refreshResumeSaveState(): void {
+    if (this.state === 'TRANSFER_REQUIRED' || this.state === 'CONFLICT_PENDING_REVIEW') return;
+    this.state = this.submitted || this.pendingOperations().length === 0 ? 'SAVED' : 'NOT_YET_RECEIVED';
   }
 
   /** Writes a full-value operation to durable storage before any network send. */
@@ -139,8 +164,33 @@ export class DurableJournal {
     }
   }
 
-  markSubmitted(): void {
+  /**
+   * Builds a stable submit request for this sitting. The submission_id is
+   * generated once, persisted immediately, and reused across retries and page
+   * reloads until a receipt is confirmed. Returns null without a client token.
+   */
+  buildSubmitRequest(): SubmitRequest | null {
+    if (!this.hasClientToken) return null;
+    if (!this.snapshot.submission_id) {
+      this.snapshot.submission_id = globalThis.crypto.randomUUID();
+      this.persist();
+    }
+    const finalSeq = this.snapshot.operations.reduce((m, op) => Math.max(m, op.seq), 0);
+    return {
+      submission_id: this.snapshot.submission_id,
+      sitting_id: this.sittingID,
+      epoch: this.snapshot.epoch,
+      client_token: this.snapshot.client_token,
+      final_seq: finalSeq,
+      client_time: this.now(),
+    };
+  }
+
+  markSubmitted(receipt?: Receipt): void {
     this.submitted = true;
+    this.snapshot.submitted = true;
+    if (receipt) this.snapshot.receipt = receipt;
+    this.state = 'SAVED';
     this.persist();
   }
 

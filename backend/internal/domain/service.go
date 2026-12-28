@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -46,8 +47,16 @@ func (s *Service) ProvisionSitting(ctx context.Context, sittingID, sittingCode, 
 	if sittingID == "" || sessionID == "" || institutionID == "" || clientToken == "" {
 		return Sitting{}, newError(CodeInvalidInput, "sitting_id, exam_session_id, institution_id and client_token are required")
 	}
+	var closedOne int
+	err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM session_closures WHERE exam_session_id = ?`, sessionID).Scan(&closedOne)
+	if err == nil {
+		return Sitting{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
+	if err != sql.ErrNoRows {
+		return Sitting{}, err
+	}
 	now := s.Now()
-	_, err := s.DB.ExecContext(ctx, `
+	_, err = s.DB.ExecContext(ctx, `
 		INSERT INTO sittings (sitting_id, sitting_code, exam_session_id, institution_id, state, client_token,
 			active_epoch, ack_seq, highest_committed_seq, deadline_at, created_at, updated_at)
 		VALUES (?, ?, ?, ?, 'ACTIVE', ?, 1, 0, 0, ?, ?, ?)`,
@@ -114,6 +123,20 @@ func (s *Service) getSitting(ctx context.Context, tx *sql.Tx, sittingID string) 
 		st.DeadlineAt = &deadline.String
 	}
 	return st, nil
+}
+
+// isSessionClosedTx reports whether OperatorClose has sealed this session so no
+// new writes can commit after its hashes were confirmed.
+func (s *Service) isSessionClosedTx(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
+	var one int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM session_closures WHERE exam_session_id = ?`, sessionID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) committedSeqs(ctx context.Context, tx *sql.Tx, sittingID string) ([]int64, error) {
@@ -211,7 +234,7 @@ func (s *Service) SyncState(ctx context.Context, sittingID string) (contracts.Si
 	for qid, op := range winners {
 		answers[qid] = op.Value
 	}
-	return contracts.SittingSyncState{
+	state := contracts.SittingSyncState{
 		SittingID:           sittingID,
 		State:               st.State,
 		ActiveEpoch:         st.ActiveEpoch,
@@ -220,7 +243,11 @@ func (s *Service) SyncState(ctx context.Context, sittingID string) (contracts.Si
 		Answers:             answers,
 		Receipt:             receipt,
 		ServerTime:          s.Now(),
-	}, nil
+	}
+	if err := s.V.Validate("sitting-sync-state", state); err != nil {
+		return contracts.SittingSyncState{}, err
+	}
+	return state, nil
 }
 
 func canonicalJSON(v any) (string, error) {
@@ -332,6 +359,11 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 	if err != nil {
 		return contracts.AnswerAck{}, err
 	}
+	if closed, err := s.isSessionClosedTx(ctx, tx, st.ExamSessionID); err != nil {
+		return contracts.AnswerAck{}, err
+	} else if closed {
+		return contracts.AnswerAck{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
 	ack := contracts.AnswerAck{
 		SittingID:  batch.SittingID,
 		Epoch:      st.ActiveEpoch,
@@ -437,6 +469,9 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 	if ack.Status == "" {
 		ack.Status = "ACCEPTED"
 	}
+	if err := s.V.Validate("answer-ack", ack); err != nil {
+		return contracts.AnswerAck{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return contracts.AnswerAck{}, err
 	}
@@ -481,11 +516,26 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest) (cont
 	if err != nil {
 		return contracts.Receipt{}, err
 	}
+	// Idempotent by sitting_id: any repeat submit for an already-submitted sitting
+	// returns the stored receipt (retries after a lost response survive restart and
+	// never need the original submission_id).
 	if existing != nil {
-		if existing.SubmissionID != req.SubmissionID {
-			return contracts.Receipt{}, newError(CodeConflict, "sitting already submitted", existing)
-		}
 		return *existing, nil
+	}
+	if closed, err := s.isSessionClosedTx(ctx, tx, st.ExamSessionID); err != nil {
+		return contracts.Receipt{}, err
+	} else if closed {
+		return contracts.Receipt{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
+	// A submission_id already used by a different sitting is a clean conflict (409),
+	// never a primary-key constraint failure (500).
+	var otherSitting string
+	err = tx.QueryRowContext(ctx, `SELECT sitting_id FROM submissions WHERE submission_id = ?`, req.SubmissionID).Scan(&otherSitting)
+	if err == nil {
+		return contracts.Receipt{}, newError(CodeConflict, "submission_id belongs to another sitting")
+	}
+	if err != sql.ErrNoRows {
+		return contracts.Receipt{}, err
 	}
 	if req.Epoch != st.ActiveEpoch || !strings.EqualFold(req.ClientToken, st.ClientToken) {
 		return contracts.Receipt{}, newError(CodeTransferNeeded, "submit requires the active epoch and client token")
@@ -529,6 +579,11 @@ func (s *Service) Finalize(ctx context.Context, sittingID, reason string) (contr
 	}
 	if existing != nil {
 		return *existing, nil
+	}
+	if closed, err := s.isSessionClosedTx(ctx, tx, st.ExamSessionID); err != nil {
+		return contracts.Receipt{}, err
+	} else if closed {
+		return contracts.Receipt{}, newError(CodeAlreadyClosed, "exam session is closed")
 	}
 	seqs, err := s.committedSeqs(ctx, tx, sittingID)
 	if err != nil {
@@ -574,6 +629,9 @@ func (s *Service) commitSubmission(ctx context.Context, tx *sql.Tx, st Sitting, 
 		SubmittedAt:  now,
 		Status:       status,
 	}
+	if err := s.V.Validate("receipt", receipt); err != nil {
+		return contracts.Receipt{}, err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO submissions
 		(submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -590,10 +648,31 @@ func (s *Service) commitSubmission(ctx context.Context, tx *sql.Tx, st Sitting, 
 	return receipt, nil
 }
 
+// EventBatchRequest carries the exact raw event objects of an incoming batch so
+// events with unknown schema versions can be quarantined verbatim (including
+// fields and values a v1 struct would drop).
+type EventBatchRequest struct {
+	BatchID     string
+	SittingID   string
+	ClientToken string
+	Events      []json.RawMessage
+}
+
 // IngestEvents deduplicates by event_id and quarantines conflicting payloads or
-// unknown schema versions. received_at is server-owned.
-func (s *Service) IngestEvents(ctx context.Context, batch contracts.EventBatch) (contracts.EventAck, error) {
-	if err := s.V.Validate("event-batch", batch); err != nil {
+// unknown schema versions. received_at is server-owned. The outer batch is
+// validated against event-batch (which enforces the full v1 eventEnvelope only
+// for schema_version == 1); each quarantined event is stored from its raw JSON.
+func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest) (contracts.EventAck, error) {
+	rawEnvelope, err := json.Marshal(struct {
+		BatchID     string            `json:"batch_id"`
+		SittingID   string            `json:"sitting_id"`
+		ClientToken string            `json:"client_token"`
+		Events      []json.RawMessage `json:"events"`
+	}{batch.BatchID, batch.SittingID, batch.ClientToken, batch.Events})
+	if err != nil {
+		return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
+	}
+	if err := s.V.ValidateJSON("event-batch", rawEnvelope); err != nil {
 		return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
 	}
 	now := s.Now()
@@ -606,6 +685,11 @@ func (s *Service) IngestEvents(ctx context.Context, batch contracts.EventBatch) 
 	if err != nil {
 		return contracts.EventAck{}, err
 	}
+	if closed, err := s.isSessionClosedTx(ctx, tx, st.ExamSessionID); err != nil {
+		return contracts.EventAck{}, err
+	} else if closed {
+		return contracts.EventAck{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
 	ack := contracts.EventAck{
 		SittingID:        batch.SittingID,
 		AcceptedEventIDs: []string{},
@@ -613,19 +697,32 @@ func (s *Service) IngestEvents(ctx context.Context, batch contracts.EventBatch) 
 		ServerTime:       now,
 	}
 	tokenMatch := strings.EqualFold(batch.ClientToken, st.ClientToken)
-	for _, ev := range batch.Events {
-		ev.ReceivedAt = now
-		if ev.SittingID != batch.SittingID {
+	for _, rawEv := range batch.Events {
+		var m map[string]any
+		dec := json.NewDecoder(bytes.NewReader(rawEv))
+		dec.UseNumber()
+		if err := dec.Decode(&m); err != nil {
+			return contracts.EventAck{}, newError(CodeInvalidInput, "event must be a JSON object")
+		}
+		evID, _ := m["event_id"].(string)
+		evSittingID, _ := m["sitting_id"].(string)
+		schemaVersion := schemaVersionOf(m["schema_version"])
+		if evSittingID != batch.SittingID {
 			return contracts.EventAck{}, newError(CodeInvalidInput, "event sitting_id must match batch")
 		}
 		var conflictReason string
 		switch {
+		case schemaVersion != 1:
+			conflictReason = "unknown_schema_version"
 		case !tokenMatch:
 			conflictReason = "stale_client"
-		case ev.SchemaVersion != 1:
-			conflictReason = "unknown_schema_version"
 		}
 		if conflictReason == "" {
+			var ev contracts.EventEnvelope
+			if err := json.Unmarshal(rawEv, &ev); err != nil {
+				return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
+			}
+			ev.ReceivedAt = now
 			canon := string(ev.CanonicalEventBytes())
 			var existing string
 			err := tx.QueryRowContext(ctx, `SELECT canonical_json FROM events WHERE event_id = ?`, ev.EventID).Scan(&existing)
@@ -653,9 +750,9 @@ func (s *Service) IngestEvents(ctx context.Context, batch contracts.EventBatch) 
 				continue
 			}
 		}
-		ack.Conflicts = append(ack.Conflicts, contracts.EventConflict{EventID: ev.EventID, Reason: conflictReason})
+		ack.Conflicts = append(ack.Conflicts, contracts.EventConflict{EventID: evID, Reason: conflictReason})
 		q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
-			Reason: conflictReason, RecordType: "event_envelope", Raw: ev,
+			Reason: conflictReason, RecordType: "event_envelope", Raw: m,
 		})
 		if err != nil {
 			return contracts.EventAck{}, err
@@ -664,10 +761,32 @@ func (s *Service) IngestEvents(ctx context.Context, batch contracts.EventBatch) 
 			return contracts.EventAck{}, err
 		}
 	}
+	if err := s.V.Validate("event-ack", ack); err != nil {
+		return contracts.EventAck{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return contracts.EventAck{}, err
 	}
 	return ack, nil
+}
+
+func schemaVersionOf(v any) int64 {
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return -1
+		}
+		return i
+	case float64:
+		return int64(n)
+	case int:
+		return int64(n)
+	case int64:
+		return n
+	default:
+		return -1
+	}
 }
 
 // Transfer requires invigilator approval (stubbed with StaffToken for this
@@ -702,6 +821,11 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, s
 	st, err := s.getSitting(ctx, tx, req.SittingID)
 	if err != nil {
 		return contracts.TransferResponse{}, err
+	}
+	if closed, err := s.isSessionClosedTx(ctx, tx, st.ExamSessionID); err != nil {
+		return contracts.TransferResponse{}, err
+	} else if closed {
+		return contracts.TransferResponse{}, newError(CodeAlreadyClosed, "exam session is closed")
 	}
 	resp = contracts.TransferResponse{
 		TransferID:          req.TransferID,
@@ -752,6 +876,22 @@ func (s *Service) PendingOutbox(ctx context.Context, limit int) ([]OutboxRow, er
 		return nil, err
 	}
 	defer rows.Close()
+	return scanOutboxRows(rows)
+}
+
+// PendingOutboxForSession returns pending items for a single exam session so a
+// sync batch never mixes exam_session_id values.
+func (s *Service) PendingOutboxForSession(ctx context.Context, sessionID string, limit int) ([]OutboxRow, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT outbox_id, exam_session_id, item_type, dedup_key, payload_json, created_at, attempts
+		FROM outbox WHERE delivered_at IS NULL AND exam_session_id = ? ORDER BY created_at, outbox_id LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOutboxRows(rows)
+}
+
+func scanOutboxRows(rows *sql.Rows) ([]OutboxRow, error) {
 	var out []OutboxRow
 	for rows.Next() {
 		var r OutboxRow
@@ -802,16 +942,18 @@ func (s *Service) RecordSyncAck(ctx context.Context, ack contracts.SyncAck) erro
 }
 
 type CloseReport struct {
-	ExamSessionID   string            `json:"exam_session_id"`
-	PendingOutbox   int               `json:"pending_outbox"`
-	HashMismatches  map[string]string `json:"hash_mismatches"`
-	ClosedAt        string            `json:"closed_at"`
-	ConfirmedHashes map[string]string `json:"confirmed_hashes"`
+	ExamSessionID       string            `json:"exam_session_id"`
+	PendingOutbox       int               `json:"pending_outbox"`
+	UnsubmittedSittings []string          `json:"unsubmitted_sittings"`
+	HashMismatches      map[string]string `json:"hash_mismatches"`
+	ClosedAt            string            `json:"closed_at"`
+	ConfirmedHashes     map[string]string `json:"confirmed_hashes"`
 }
 
 // OperatorClose enforces the retention gate: nothing may be deleted until
-// central has confirmed matching submission hashes and an operator closes the
-// session.
+// every sitting in the session has a submission, all outbox items are delivered,
+// central has confirmed matching submission hashes, and an operator closes the
+// session. Closing seals the session against further writes and is idempotent.
 func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken string) (CloseReport, error) {
 	if staffToken == "" || staffToken != s.StaffToken {
 		return CloseReport{}, newError(CodeForbidden, "operator approval required")
@@ -822,35 +964,62 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken strin
 		return CloseReport{}, err
 	}
 	defer tx.Rollback()
+
+	var priorConfirmed, priorClosedAt string
+	err = tx.QueryRowContext(ctx, `SELECT confirmed_hashes, closed_at FROM session_closures WHERE exam_session_id = ?`, sessionID).
+		Scan(&priorConfirmed, &priorClosedAt)
+	if err == nil {
+		report := CloseReport{
+			ExamSessionID:       sessionID,
+			PendingOutbox:       0,
+			UnsubmittedSittings: []string{},
+			HashMismatches:      map[string]string{},
+			ClosedAt:            priorClosedAt,
+			ConfirmedHashes:     map[string]string{},
+		}
+		if err := json.Unmarshal([]byte(priorConfirmed), &report.ConfirmedHashes); err != nil {
+			return CloseReport{}, err
+		}
+		return report, nil
+	}
+	if err != sql.ErrNoRows {
+		return CloseReport{}, err
+	}
+
 	var pending int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox WHERE exam_session_id = ? AND delivered_at IS NULL`, sessionID).Scan(&pending); err != nil {
 		return CloseReport{}, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT s.sitting_id, s.answer_hash, c.answer_hash
-		FROM submissions s LEFT JOIN central_hashes c ON c.sitting_id = s.sitting_id
-		JOIN sittings st ON st.sitting_id = s.sitting_id
+	rows, err := tx.QueryContext(ctx, `SELECT st.sitting_id, s.answer_hash, c.answer_hash
+		FROM sittings st
+		LEFT JOIN submissions s ON s.sitting_id = st.sitting_id
+		LEFT JOIN central_hashes c ON c.sitting_id = st.sitting_id
 		WHERE st.exam_session_id = ?`, sessionID)
 	if err != nil {
 		return CloseReport{}, err
 	}
 	report := CloseReport{
-		ExamSessionID:   sessionID,
-		PendingOutbox:   pending,
-		HashMismatches:  map[string]string{},
-		ConfirmedHashes: map[string]string{},
-		ClosedAt:        now,
+		ExamSessionID:       sessionID,
+		PendingOutbox:       pending,
+		UnsubmittedSittings: []string{},
+		HashMismatches:      map[string]string{},
+		ConfirmedHashes:     map[string]string{},
+		ClosedAt:            now,
 	}
 	for rows.Next() {
-		var sittingID, edgeHash string
-		var centralHash sql.NullString
+		var sittingID string
+		var edgeHash, centralHash sql.NullString
 		if err := rows.Scan(&sittingID, &edgeHash, &centralHash); err != nil {
 			rows.Close()
 			return CloseReport{}, err
 		}
-		if !centralHash.Valid || centralHash.String != edgeHash {
-			report.HashMismatches[sittingID] = "edge=" + edgeHash + " central=" + centralHash.String
-		} else {
-			report.ConfirmedHashes[sittingID] = edgeHash
+		switch {
+		case !edgeHash.Valid:
+			report.UnsubmittedSittings = append(report.UnsubmittedSittings, sittingID)
+		case !centralHash.Valid || centralHash.String != edgeHash.String:
+			report.HashMismatches[sittingID] = "edge=" + edgeHash.String + " central=" + centralHash.String
+		default:
+			report.ConfirmedHashes[sittingID] = edgeHash.String
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -858,7 +1027,8 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken strin
 		return CloseReport{}, err
 	}
 	rows.Close()
-	if pending > 0 || len(report.HashMismatches) > 0 {
+	sort.Strings(report.UnsubmittedSittings)
+	if pending > 0 || len(report.UnsubmittedSittings) > 0 || len(report.HashMismatches) > 0 {
 		return report, newError(CodeConflict, "session cannot be closed yet", report)
 	}
 	confirmed, err := canonicalJSON(report.ConfirmedHashes)
@@ -892,6 +1062,15 @@ func (s *Service) PurgeClosedSession(ctx context.Context, sessionID, staffToken 
 	}
 	if err != nil {
 		return err
+	}
+	var unsubmitted int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sittings st
+		LEFT JOIN submissions s ON s.sitting_id = st.sitting_id
+		WHERE st.exam_session_id = ? AND s.sitting_id IS NULL`, sessionID).Scan(&unsubmitted); err != nil {
+		return err
+	}
+	if unsubmitted > 0 {
+		return newError(CodeConflict, "session has unsubmitted sittings")
 	}
 	for _, table := range []string{"outbox", "answer_ops", "events", "quarantine", "transfers", "submissions", "central_hashes", "sittings"} {
 		query := fmt.Sprintf(`DELETE FROM %s WHERE sitting_id IN (SELECT sitting_id FROM sittings WHERE exam_session_id = ?)`, table)

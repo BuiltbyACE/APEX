@@ -9,8 +9,8 @@
     "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
     "state": { "$ref": "definitions.schema.json#/$defs/sittingState" },
     "active_epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
-    "ack_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
-    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "ack_seq": { "$ref": "definitions.schema.json#/$defs/seqOrZero" },
+    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seqOrZero" },
     "answers": {
       "type": "object",
       "description": "Current full answer value per question_id, derived from committed operations",

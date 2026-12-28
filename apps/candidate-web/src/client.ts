@@ -24,16 +24,28 @@ export class EdgeClient {
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
-  private headers(extra: Record<string, string> = {}): HeadersInit {
+  /**
+   * Builds request headers with the SEB Config Key hash header
+   * (X-SafeExamBrowser-ConfigKeyHash = lowercase hex SHA-256 of the absolute
+   * request URL without fragment followed by the Config Key). Never sends the
+   * raw Config Key on the wire.
+   */
+  private async headers(absoluteURL: string, extra: Record<string, string> = {}): Promise<HeadersInit> {
     const h: Record<string, string> = { ...extra };
-    if (this.opts.configKey) h['X-SEB-Config-Key'] = this.opts.configKey;
+    if (this.opts.configKey) {
+      const hashInput = absoluteURL.split('#')[0] + this.opts.configKey;
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(hashInput));
+      const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+      h['X-SafeExamBrowser-ConfigKeyHash'] = hex;
+    }
     return h;
   }
 
   private async post<T>(path: string, body: unknown, extra: Record<string, string> = {}): Promise<T> {
-    const resp = await this.fetchImpl(this.opts.baseURL + path, {
+    const url = this.opts.baseURL + path;
+    const resp = await this.fetchImpl(url, {
       method: 'POST',
-      headers: this.headers({ 'Content-Type': 'application/json', ...extra }),
+      headers: await this.headers(url, { 'Content-Type': 'application/json', ...extra }),
       body: JSON.stringify(body),
     });
     if (!resp.ok) {
@@ -43,7 +55,8 @@ export class EdgeClient {
   }
 
   private async get<T>(path: string): Promise<T> {
-    const resp = await this.fetchImpl(this.opts.baseURL + path, { headers: this.headers() });
+    const url = this.opts.baseURL + path;
+    const resp = await this.fetchImpl(url, { headers: await this.headers(url) });
     if (!resp.ok) {
       throw new Error(`${path} returned ${resp.status}: ${await resp.text()}`);
     }

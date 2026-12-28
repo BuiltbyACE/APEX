@@ -159,6 +159,54 @@
       "schema": "sync-ack",
       "valid": true,
       "data": { "sync_id": "55555555-5555-4555-8555-555555555555", "accepted_outbox_ids": [ "99999999-9999-4999-8999-999999999999" ], "conflicts": [], "answer_hashes": { "11111111-1111-4111-8111-111111111111": "c02ebcf17b6ffdb4a9ed65191643c9b25fd4feedd18b73dd6baa018fea2e22fa" }, "committed_at": "2026-12-25T06:00:02Z" }
+    },
+    {
+      "name": "answer-ack allows zero ack_seq and highest_committed_seq",
+      "schema": "answer-ack",
+      "valid": true,
+      "data": { "sitting_id": "11111111-1111-4111-8111-111111111111", "epoch": 1, "ack_seq": 0, "highest_committed_seq": 0, "status": "ACCEPTED", "conflicts": [], "server_time": "2026-12-25T06:00:01Z" }
+    },
+    {
+      "name": "sitting-sync-state allows zero cursors",
+      "schema": "sitting-sync-state",
+      "valid": true,
+      "data": { "sitting_id": "11111111-1111-4111-8111-111111111111", "state": "ACTIVE", "active_epoch": 1, "ack_seq": 0, "highest_committed_seq": 0, "answers": {}, "receipt": null, "server_time": "2026-12-25T06:00:01Z" }
+    },
+    {
+      "name": "receipt allows final_seq 0 for blank finalization",
+      "schema": "receipt",
+      "valid": true,
+      "data": { "submission_id": "77777777-7777-4777-8777-777777777777", "sitting_id": "11111111-1111-4111-8111-111111111111", "epoch": 1, "final_seq": 0, "answer_hash": "c02ebcf17b6ffdb4a9ed65191643c9b25fd4feedd18b73dd6baa018fea2e22fa", "submitted_at": "2026-12-25T06:00:01Z", "status": "SUBMITTED" }
+    },
+    {
+      "name": "submit-request allows final_seq 0",
+      "schema": "submit-request",
+      "valid": true,
+      "data": { "submission_id": "77777777-7777-4777-8777-777777777777", "sitting_id": "11111111-1111-4111-8111-111111111111", "epoch": 1, "client_token": "44444444-4444-4444-8444-444444444444", "final_seq": 0, "client_time": "2026-12-25T06:00:00Z" }
+    },
+    {
+      "name": "event-batch accepts unknown schema version for quarantine with extra fields",
+      "schema": "event-batch",
+      "valid": true,
+      "data": { "batch_id": "55555555-5555-4555-8555-555555555555", "sitting_id": "11111111-1111-4111-8111-111111111111", "client_token": "44444444-4444-4444-8444-444444444444", "events": [ { "event_id": "66666666-6666-4666-8666-666666666666", "event_type": "future_event", "schema_version": 2, "category": "future_category", "institution_id": "22222222-2222-4222-8222-222222222222", "exam_session_id": "33333333-3333-4333-8333-333333333333", "sitting_id": "11111111-1111-4111-8111-111111111111", "epoch": 1, "source": "candidate_runtime", "occurred_at": "2026-12-25T06:00:00Z", "payload": {}, "v2_only_field": "preserved" } ] }
+    },
+    {
+      "name": "event-batch still enforces strict v1 envelope when schema_version is 1",
+      "schema": "event-batch",
+      "valid": false,
+      "data": { "batch_id": "55555555-5555-4555-8555-555555555555", "sitting_id": "11111111-1111-4111-8111-111111111111", "client_token": "44444444-4444-4444-8444-444444444444", "events": [ { "event_id": "66666666-6666-4666-8666-666666666666", "event_type": "camera_disconnected", "schema_version": 1, "category": "technical", "institution_id": "22222222-2222-4222-8222-222222222222", "exam_session_id": "33333333-3333-4333-8333-333333333333", "sitting_id": "11111111-1111-4111-8111-111111111111", "epoch": 1, "source": "candidate_runtime", "occurred_at": "2026-12-25T06:00:00Z", "payload": {}, "extra": true } ] }
+    },
+    {
+      "name": "sync-ack allows invalid_payload conflict reason",
+      "schema": "sync-ack",
+      "valid": true,
+      "data": { "sync_id": "55555555-5555-4555-8555-555555555555", "accepted_outbox_ids": [], "conflicts": [ { "outbox_id": "99999999-9999-4999-8999-999999999999", "dedup_key": "k1", "reason": "invalid_payload" } ], "answer_hashes": {}, "committed_at": "2026-12-25T06:00:02Z" }
+    },
+    {
+      "name": "quarantine-record allows invalid_payload reason and non-domain record types",
+      "schema": "quarantine-record",
+      "valid": true,
+      "data": { "quarantine_id": "99999999-9999-4999-8999-999999999999", "sitting_id": "11111111-1111-4111-8111-111111111111", "reason": "invalid_payload", "record_type": "transfer", "raw_payload": { "bad": true }, "quarantined_at": "2026-12-25T06:00:01Z", "disposition": "PENDING_REVIEW" }
     }
   ]
 }

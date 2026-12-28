@@ -302,16 +302,30 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if !s.checkSEB(w, r) {
 		return
 	}
-	var batch contracts.EventBatch
-	if err := s.Validator.DecodeJSON("event-batch", readBody(r), &batch); err != nil {
+	raw := readBody(r)
+	// Validate against the event-batch schema first (unknown schema versions are
+	// valid envelope items so they can be quarantined, never dropped with 400).
+	if err := s.Validator.ValidateJSON("event-batch", raw); err != nil {
 		writeDomainError(w, domain.NewInvalidInput(err.Error()))
 		return
 	}
-	if batch.SittingID != r.PathValue("id") {
+	var wire struct {
+		BatchID     string            `json:"batch_id"`
+		SittingID   string            `json:"sitting_id"`
+		ClientToken string            `json:"client_token"`
+		Events      []json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		return
+	}
+	if wire.SittingID != r.PathValue("id") {
 		writeDomainError(w, domain.NewInvalidInput("path id does not match event batch sitting_id"))
 		return
 	}
-	ack, err := s.Service.IngestEvents(r.Context(), batch)
+	ack, err := s.Service.IngestEvents(r.Context(), domain.EventBatchRequest{
+		BatchID: wire.BatchID, SittingID: wire.SittingID, ClientToken: wire.ClientToken, Events: wire.Events,
+	})
 	if err != nil {
 		writeDomainError(w, err)
 		return

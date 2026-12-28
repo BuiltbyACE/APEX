@@ -8,8 +8,8 @@
   "properties": {
     "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
     "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
-    "ack_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
-    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "ack_seq": { "$ref": "definitions.schema.json#/$defs/seqOrZero" },
+    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seqOrZero" },
     "status": {
       "type": "string",
       "enum": ["ACCEPTED", "PARTIAL_CONFLICT", "REJECTED_EPOCH", "TRANSFER_REQUIRED"]

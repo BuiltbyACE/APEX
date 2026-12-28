@@ -10,7 +10,7 @@
     "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
     "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
     "client_token": { "$ref": "definitions.schema.json#/$defs/clientToken" },
-    "final_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "final_seq": { "$ref": "definitions.schema.json#/$defs/seqOrZero" },
     "client_time": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
   }
 }

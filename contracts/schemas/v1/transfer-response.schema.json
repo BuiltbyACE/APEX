@@ -10,7 +10,7 @@
     "sitting_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
     "epoch": { "$ref": "definitions.schema.json#/$defs/epoch" },
     "client_token": { "$ref": "definitions.schema.json#/$defs/clientToken" },
-    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seq" },
+    "highest_committed_seq": { "$ref": "definitions.schema.json#/$defs/seqOrZero" },
     "transferred_at": { "$ref": "definitions.schema.json#/$defs/utcDateTime" }
   }
 }

@@ -3,6 +3,7 @@ package edge
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,7 +42,18 @@ func (s *Sender) SendOnce(ctx context.Context) (int, error) {
 	if s.Config.CentralURL == "" {
 		return 0, fmt.Errorf("central URL not configured")
 	}
-	rows, err := s.Service.PendingOutbox(ctx, s.Config.BatchSize)
+	// One sync batch carries items from a single exam_session_id: pick the oldest
+	// pending session and send up to BatchSize items from that session only.
+	var sessionID string
+	err := s.DB.QueryRowContext(ctx, `SELECT exam_session_id FROM outbox
+		WHERE delivered_at IS NULL ORDER BY created_at, outbox_id LIMIT 1`).Scan(&sessionID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	rows, err := s.Service.PendingOutboxForSession(ctx, sessionID, s.Config.BatchSize)
 	if err != nil {
 		return 0, err
 	}
@@ -49,6 +61,7 @@ func (s *Sender) SendOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	items := make([]contracts.SyncItem, 0, len(rows))
+	sentIDs := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		items = append(items, contracts.SyncItem{
 			OutboxID:  r.OutboxID,
@@ -56,11 +69,12 @@ func (s *Sender) SendOnce(ctx context.Context) (int, error) {
 			DedupKey:  r.DedupKey,
 			Payload:   r.Payload,
 		})
+		sentIDs[r.OutboxID] = true
 	}
 	batch := contracts.SyncBatch{
 		SyncID:        uuid.NewString(),
 		EdgeDeviceID:  s.Config.EdgeDeviceID,
-		ExamSessionID: rows[0].ExamSessionID,
+		ExamSessionID: sessionID,
 		SentAt:        contracts.UTCNow(),
 		Items:         items,
 	}
@@ -97,11 +111,25 @@ func (s *Sender) SendOnce(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("central ack sync_id mismatch")
 	}
 	covered := map[string]bool{}
-	for _, id := range ack.AcceptedOutboxIDs {
+	checkCovered := func(id string) error {
+		if !sentIDs[id] {
+			return fmt.Errorf("central ack references unsent outbox item %s", id)
+		}
+		if covered[id] {
+			return fmt.Errorf("central ack reports outbox item %s more than once", id)
+		}
 		covered[id] = true
+		return nil
+	}
+	for _, id := range ack.AcceptedOutboxIDs {
+		if err := checkCovered(id); err != nil {
+			return 0, err
+		}
 	}
 	for _, c := range ack.Conflicts {
-		covered[c.OutboxID] = true
+		if err := checkCovered(c.OutboxID); err != nil {
+			return 0, err
+		}
 	}
 	for _, item := range items {
 		if !covered[item.OutboxID] {

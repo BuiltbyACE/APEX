@@ -238,6 +238,10 @@ var CentralMigrations = []string{
 		committed_at TEXT NOT NULL,
 		ack_json TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS sync_batch_requests (
+		sync_id TEXT PRIMARY KEY,
+		request_hash TEXT NOT NULL
+	)`,
 }
 
 var ErrNotFound = errors.New("not found")

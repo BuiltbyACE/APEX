@@ -20,7 +20,7 @@
         "properties": {
           "outbox_id": { "$ref": "definitions.schema.json#/$defs/uuid" },
           "dedup_key": { "type": "string" },
-          "reason": { "type": "string", "enum": ["content_conflict", "unknown_schema_version"] }
+          "reason": { "type": "string", "enum": ["content_conflict", "unknown_schema_version", "invalid_payload"] }
         }
       }
     },
