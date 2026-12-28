@@ -264,19 +264,17 @@ Use `-tls-cert` / `-tls-key` for HTTPS in real SEB, with `-seb-config-key` set t
 | Actual disk flush behavior | Pending |
 | School network and edge hardware | Pending |
 | Privacy and legal approval | Pending |
-| Mnara infrastructure survey | Pending |
+| Mnara infrastructure survey | Confirmed context recorded; hardware, permissions and contacts OPEN (`docs/outreach/mnara-survey.md`) |
 
-Blocking gates before student data or a dry run: real SEB HTTPS survival check on a Windows laptop, physical Q1 hard power-off verification, and the privacy/legal checklist in `docs/privacy/checklist.md` (DPIA, jurisdiction, guardian consent, no-camera option, controller/processor roles, retention, access/deletion, incident contact).
+Blocking gates before student data or a dry run: real SEB HTTPS survival check on a Windows laptop, physical Q1 hard power-off verification, and the privacy/legal checklist in `docs/privacy/checklist.md` (DPIA, legal assessment, guardian consent, no-camera option, controller/processor roles, retention, access/deletion, incident contact).
 
 ## Initial pilot direction
 
-The first intended deployment is a supervised school computer laboratory, with Year 10 and Year 11 as the proposed initial cohort.
+Confirmed decisions (ADR 013): the first pilot is a **non-graded mock** for **Year 10 and Year 11** in a **supervised school computer laboratory**. APEX is a standalone examination platform; Mnara owns student records and final academic results, while APEX owns examination versions, sittings, answers and monitoring. Mnara operates in Kenya and its published privacy policy references the Kenya Data Protection Act 2019. The existing Mnara system is SafariStack-developed (Django/DRF, Angular, PostgreSQL).
 
-The first examination is intended to be a non-graded mock assessment.
+The first pilot is **MOCK-only and staging-only**. Mock results must remain isolated from production report cards, and APEX is not connected to production report cards. Remote-home functionality is out of scope for the first pilot. Lab network and edge configuration stay adaptable while enrolment, hardware counts, OS, power backup, SEB install permission, staging environment, integration interface, named invigilators and consent/DPO contacts remain OPEN (`docs/outreach/mnara-survey.md`).
 
-The pilot must pass its reliability, security, privacy, and operational gates before any live graded examination is considered.
-
-Mock results must remain isolated from production report cards.
+The pilot must pass its reliability, security, privacy, and operational gates before any live graded examination is considered. No physical reliability, SEB compatibility or pilot readiness is claimed until the corresponding tests pass.
 
 ## Repository structure
 

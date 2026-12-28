@@ -8,7 +8,7 @@ This milestone uses synthetic identifiers and synthetic answer values only. No n
 
 | # | Item | Owner | Status |
 |---|---|---|---|
-| 1 | Jurisdiction determination and applicable law (e.g. Kenya Data Protection Act, ODPC guidance on children's data) | Legal / Mnara contact | OPEN — start now |
+| 1 | Jurisdiction determination and applicable law (Kenya / Kenya Data Protection Act 2019 confirmed; ODPC guidance on children's data and applicability still to be assessed) | Legal / Mnara contact | OPEN — confirmed country and Act; legal assessment pending |
 | 2 | DPIA / children's data impact assessment, including camera monitoring and automated analysis risks | Legal + technical lead | OPEN — start now |
 | 3 | Controller / processor roles for school, Mnara and this project, documented in a data processing agreement | Legal / school | OPEN |
 | 4 | Parent/guardian consent process and age-appropriate child notice (plain language, what is observed, who sees it) | School + legal | OPEN — start now |
@@ -22,5 +22,7 @@ This milestone uses synthetic identifiers and synthetic answer values only. No n
 ## Parallel work now
 
 Items 1, 2 and 4 are legal/process tasks that run in parallel with the durability build. Any design change they require (for example different consent capture, retention deletion tooling, or excluding an event category) is part of the build before pilot features start.
+
+Starting drafts (not sent, not legally approved): `docs/privacy/consent-process.md` (plain-language baseline, parent/guardian notice and child assent, process steps) and `docs/outreach/mnara-survey.md` (§27 infrastructure and consent questions for Mnara). Sending either requires the Mnara/school contact channel and legal review.
 
 **Hard stop:** do not load names, rosters, student images or real exam content, and do not run the dry run with student volunteers, until every row above is closed and signed off.
