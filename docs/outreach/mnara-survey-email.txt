@@ -1,0 +1,25 @@
+Subject: APEX Pilot 1 — remaining infrastructure and consent questions (Mnara)
+
+Hello,
+
+Thank you for confirming the pilot cohort (Year 10 and Year 11), the non-graded mock format, the supervised school computer laboratory, the ownership split (Mnara owns student records and final academic results; APEX owns examination versions, sittings, answers and monitoring), and the Kenya / Kenya Data Protection Act 2019 context. We have recorded these as decisions and will not ask you to confirm them again.
+
+To finish readiness planning without assuming any hardware, numbers or permissions, please reply with answers to the 12 questions below (numbered 1–12) in a single response. The first pilot remains MOCK-only and staging-only, with mock results isolated from production report cards; no real student data or student-volunteer testing will take place until privacy and legal approval is complete, and remote-home functionality is not in scope.
+
+1. Exact Year 10 and Year 11 enrolment (number of candidates per year/group).
+2. Number of working lab computers, and how many have working webcams.
+3. Operating system and version on each lab computer (and whether they are managed/imaged).
+4. Wired or Wi-Fi connection between lab computers and the local edge machine.
+5. Backup power and runtime, including the network switch (UPS capacity, generator, or none).
+6. Spare machine available for the edge server.
+7. Permission to install Safe Exam Browser and import a local trusted CA certificate on the lab machines.
+8. Named invigilators and who can approve exceptions (for example a candidate who cannot use a camera).
+9. Subjects and question formats for the mock assessment.
+10. Whether a dedicated Mnara staging environment is available, and its details.
+11. Approved integration interface (if any) for staging-only mock results, plus the named data protection officer and APEX consent arrangements / required approvals.
+12. Devices students have at home (future planning only; not part of the first pilot).
+
+In parallel, we are preparing parent/guardian consent and child notice drafts for school, legal and DPO review. We will not load names, rosters, student images or real exam content, and will not run a dry run with student volunteers, until the privacy and legal checklist is closed and signed off.
+
+Thank you,
+[Name / SafariStack Solutions]

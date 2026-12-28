@@ -2,6 +2,8 @@
 
 **Status: DRAFT message — not sent.** No Mnara contact address or messaging channel is configured in this workspace. Confirmed items below are established decisions from the Mnara §27 survey resolution (see `docs/decisions/013-mnara-pilot-boundary-and-survey-status.md`); they are not re-asked. All unknown items remain **OPEN** — no hardware specifications, candidate numbers or institutional permissions are assumed.
 
+**To send:** use `docs/outreach/mnara-survey-email.txt` — the clean email body with all 12 remaining questions and no internal paths or tracker. Keep this file for your response tracker.
+
 Source of questions: `docs/architecture/Examination-Platform-Architecture (1).md` §27.
 
 ## Confirmed (decisions, not assumptions)
