@@ -59,18 +59,18 @@ type Receipt struct {
 }
 
 type EventEnvelope struct {
-	EventID        string         `json:"event_id"`
-	EventType      string         `json:"event_type"`
-	SchemaVersion  int            `json:"schema_version"`
-	Category       string         `json:"category"`
-	InstitutionID  string         `json:"institution_id"`
-	ExamSessionID  string         `json:"exam_session_id"`
-	SittingID      string         `json:"sitting_id"`
-	Epoch          int64          `json:"epoch"`
-	Source         string         `json:"source"`
-	OccurredAt     string         `json:"occurred_at"`
-	ReceivedAt     string         `json:"received_at,omitempty"`
-	Payload        map[string]any `json:"payload"`
+	EventID       string         `json:"event_id"`
+	EventType     string         `json:"event_type"`
+	SchemaVersion int            `json:"schema_version"`
+	Category      string         `json:"category"`
+	InstitutionID string         `json:"institution_id"`
+	ExamSessionID string         `json:"exam_session_id"`
+	SittingID     string         `json:"sitting_id"`
+	Epoch         int64          `json:"epoch"`
+	Source        string         `json:"source"`
+	OccurredAt    string         `json:"occurred_at"`
+	ReceivedAt    string         `json:"received_at,omitempty"`
+	Payload       map[string]any `json:"payload"`
 }
 
 // CanonicalEventBytes excludes the server-owned received_at field, so a retry
@@ -96,10 +96,10 @@ type EventConflict struct {
 }
 
 type EventAck struct {
-	SittingID         string          `json:"sitting_id"`
-	AcceptedEventIDs  []string        `json:"accepted_event_ids"`
-	Conflicts         []EventConflict `json:"conflicts"`
-	ServerTime        string          `json:"server_time"`
+	SittingID        string          `json:"sitting_id"`
+	AcceptedEventIDs []string        `json:"accepted_event_ids"`
+	Conflicts        []EventConflict `json:"conflicts"`
+	ServerTime       string          `json:"server_time"`
 }
 
 type SittingSyncState struct {
@@ -121,12 +121,15 @@ type TransferRequest struct {
 }
 
 type TransferResponse struct {
-	TransferID          string `json:"transfer_id"`
-	SittingID           string `json:"sitting_id"`
-	Epoch               int64  `json:"epoch"`
-	ClientToken         string `json:"client_token"`
-	HighestCommittedSeq int64  `json:"highest_committed_seq"`
-	TransferredAt       string `json:"transferred_at"`
+	TransferID          string  `json:"transfer_id"`
+	SittingID           string  `json:"sitting_id"`
+	Epoch               int64   `json:"epoch"`
+	ClientToken         string  `json:"client_token"`
+	HighestCommittedSeq int64   `json:"highest_committed_seq"`
+	TransferredAt       string  `json:"transferred_at"`
+	StaffID             string  `json:"staff_id"`
+	Reason              string  `json:"reason"`
+	DeviceCredential    *string `json:"device_credential,omitempty"`
 }
 
 type QuarantineRecord struct {
@@ -140,10 +143,10 @@ type QuarantineRecord struct {
 }
 
 type SyncItem struct {
-	OutboxID  string         `json:"outbox_id"`
-	ItemType  string         `json:"item_type"`
-	DedupKey  string         `json:"dedup_key"`
-	Payload   map[string]any `json:"payload"`
+	OutboxID string         `json:"outbox_id"`
+	ItemType string         `json:"item_type"`
+	DedupKey string         `json:"dedup_key"`
+	Payload  map[string]any `json:"payload"`
 }
 
 type SyncBatch struct {

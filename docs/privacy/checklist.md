@@ -14,7 +14,7 @@ This milestone uses synthetic identifiers and synthetic answer values only. No n
 | 4 | Parent/guardian consent process and age-appropriate child notice (plain language, what is observed, who sees it) | School + legal | OPEN — start now |
 | 5 | No-camera option and equivalent exam access for families who decline | School | OPEN (exception path designed in §13.2, process not yet confirmed) |
 | 6 | Retention schedule for operations, events, receipts, quarantine, exports and camera signals; deletion procedure | Legal + operations | OPEN |
-| 7 | Access control and role matrix (who can read answers, events, quarantine, exports) | Technical lead + school | OPEN (stubs only today) |
+| 7 | Access control and role matrix (who can read answers, events, quarantine, exports) | Technical lead + school | OPEN (partial Wave 1 enforcement: per-sitting `X-Device-Credential` and named invigilator/operator checks exist; full role matrix for answers/events/quarantine/exports, central tenant scoping and institutional sign-off are not in place) |
 | 8 | Student data access, correction and deletion request process with named contact | School / DPO | OPEN |
 | 9 | Incident contact, escalation path and breach notification procedure | School / DPO | OPEN |
 | 10 | Confirm no images or recording in Pilot 1 (ADR 007) and that monitoring never makes misconduct decisions (ADR 009) | Technical lead + invigilators | OPEN for pilot sign-off |

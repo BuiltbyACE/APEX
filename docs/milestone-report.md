@@ -1,5 +1,7 @@
 # Milestone report — External Validation Gate (2026-12-28)
 
+> **Addendum (2026-12-29):** this report is the historical snapshot at `dad5283` / `f729dd6` (32 contract cases). Since then, Wave 1 (`S-01`–`S-08` of `docs/engineering-plan.md`) has been implemented and verified at **synthetic/simulated scope** in the working tree (uncommitted): contract cases are now **38** (all 32 original names retained + 6 `transfer-response` cases), candidate auth uses `X-Device-Credential`, staff endpoints use named role-checked accounts, and non-dev startup/sync enforce TLS, fail-closed config and per-device HMAC. See `docs/project-checklist.md` and `docs/engineering-plan.md` for current status. **Nothing in Wave 1 changes the external gates below: physically validated and institutionally approved remain NOTHING / OPEN (real SEB, Q1 power cut, 12 Mnara §27 items and 10 privacy items all still OPEN).**
+
 Scope: §23 foundation only. No pilot features, no real student data, no production Mnara connection. Statuses below are kept strictly separate; documentation or a passing simulation never closes an external gate.
 
 ## Status ledger

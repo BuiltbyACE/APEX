@@ -20,17 +20,23 @@ import (
 
 	"apex/backend/internal/central"
 	"apex/backend/internal/contracts"
+	"apex/backend/internal/deviceauth"
 	"apex/backend/internal/domain"
 	"apex/backend/internal/edge"
 	"apex/backend/internal/store"
 )
 
 const (
-	staffToken   = "test-staff-token"
-	centralToken = "test-central-token"
-	sebConfigKey = "test-seb-config-key-digest"
-	institution  = "22222222-2222-4222-8222-222222222222"
-	sessionID    = "33333333-3333-4333-8333-333333333333"
+	staffToken        = "test-staff-token"
+	invigilatorID     = "invigilator-1"
+	invigilatorSecret = "test-invigilator-secret"
+	operatorID        = "operator-1"
+	operatorSecret    = "test-operator-secret"
+	edgeDeviceSecret  = "test-edge-device-secret"
+	centralToken      = "test-central-token"
+	sebConfigKey      = "test-seb-config-key-digest"
+	institution       = "22222222-2222-4222-8222-222222222222"
+	sessionID         = "33333333-3333-4333-8333-333333333333"
 )
 
 type harness struct {
@@ -47,10 +53,11 @@ type harness struct {
 	centralProxy *httptest.Server
 	internetUp   atomic.Bool
 
-	edgeSrv      *edge.Server
-	edgeHTTP     *httptest.Server
-	edgeBaseURL  string
-	client       *http.Client
+	edgeSrv       *edge.Server
+	edgeHTTP      *httptest.Server
+	edgeBaseURL   string
+	client        *http.Client
+	deviceSecrets map[string]string
 }
 
 func newHarness(t *testing.T, sebKey string) *harness {
@@ -78,6 +85,24 @@ func newHarness(t *testing.T, sebKey string) *harness {
 		centralDB: cDB.Path(), contractsDir: contractsDir, sebKey: sebKey,
 		centralStore: cDB, centralSrv: central.New(cDB, v, centralToken),
 		client: &http.Client{},
+		deviceSecrets: map[string]string{
+			"edge-test-1": edgeDeviceSecret,
+			"edge-A":      edgeDeviceSecret + "-A",
+			"edge-B":      edgeDeviceSecret + "-B",
+		},
+	}
+	// Central runs in non-dev mode (HMAC device signatures enforced). Named staff
+	// fixtures are also configured on central for authenticated /inspect checks.
+	h.centralSrv.StaffCredentials[invigilatorID] = domain.StaffAccount{
+		Secret: invigilatorSecret, Role: domain.RoleInvigilator, InstitutionID: institution,
+	}
+	h.centralSrv.StaffCredentials[operatorID] = domain.StaffAccount{
+		Secret: operatorSecret, Role: domain.RoleOperator, InstitutionID: institution,
+	}
+	for id, secret := range h.deviceSecrets {
+		if err := h.centralSrv.RegisterDevice(context.Background(), id, secret); err != nil {
+			t.Fatalf("register edge device %s: %v", id, err)
+		}
 	}
 	h.internetUp.Store(true)
 	h.centralHTTP = httptest.NewServer(h.centralSrv.Handler())
@@ -112,14 +137,17 @@ func (h *harness) stopEdge() {
 func (h *harness) startEdge() {
 	h.t.Helper()
 	srv, err := edge.New(edge.Config{
-		DBPath:       h.edgeDB,
-		ContractsDir: h.contractsDir,
-		StaffToken:   staffToken,
-		CentralURL:   h.centralProxy.URL,
-		CentralToken: centralToken,
-		EdgeDeviceID: "edge-test-1",
-		SEBConfigKey: h.sebKey,
-		SEBCheckHTML: filepath.Join(h.contractsDir, "..", "..", "..", "apps", "candidate-web", "seb-check.html"),
+		DBPath:           h.edgeDB,
+		ContractsDir:     h.contractsDir,
+		DevMode:          true, // local httptest proxy uses plain http; HMAC is still signed
+		StaffToken:       staffToken,
+		StaffCredentials: h.staffCredentials(),
+		CentralURL:       h.centralProxy.URL,
+		CentralToken:     centralToken,
+		EdgeDeviceID:     "edge-test-1",
+		EdgeDeviceSecret: edgeDeviceSecret,
+		SEBConfigKey:     h.sebKey,
+		SEBCheckHTML:     filepath.Join(h.contractsDir, "..", "..", "..", "apps", "candidate-web", "seb-check.html"),
 	})
 	if err != nil {
 		h.t.Fatalf("start edge: %v", err)
@@ -145,21 +173,37 @@ func (h *harness) provision(sittingID, code, clientToken string) {
 	}
 }
 
+func (h *harness) staffCredentials() map[string]domain.StaffAccount {
+	return map[string]domain.StaffAccount{
+		invigilatorID: {Secret: invigilatorSecret, Role: domain.RoleInvigilator, InstitutionID: institution},
+		operatorID:    {Secret: operatorSecret, Role: domain.RoleOperator, InstitutionID: institution},
+	}
+}
+
 func (h *harness) do(method, url string, body any, headers map[string]string) (int, []byte) {
 	h.t.Helper()
-	var reader io.Reader
+	var raw []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			h.t.Fatalf("marshal: %v", err)
 		}
-		reader = bytes.NewReader(b)
+		raw = b
+	}
+	return h.doRaw(method, url, raw, headers)
+}
+
+func (h *harness) doRaw(method, url string, raw []byte, headers map[string]string) (int, []byte) {
+	h.t.Helper()
+	var reader io.Reader
+	if raw != nil {
+		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequest(method, url, reader)
 	if err != nil {
 		h.t.Fatalf("new request: %v", err)
 	}
-	if body != nil {
+	if raw != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range headers {
@@ -182,16 +226,42 @@ func (h *harness) do(method, url string, body any, headers map[string]string) (i
 	return resp.StatusCode, b
 }
 
-func (h *harness) sebHeaders(clientToken string) map[string]string {
+// signCentralHeaders builds authenticated headers for posting a raw sync body
+// to non-dev central: bearer token + per-device HMAC signature over the body.
+func (h *harness) signCentralHeaders(deviceID string, raw []byte) map[string]string {
+	secret := h.deviceSecrets[deviceID]
+	ts := h.centralSrv.Now()
+	return map[string]string{
+		"Authorization":            "Bearer " + centralToken,
+		"Content-Type":             "application/json",
+		deviceauth.HeaderDeviceID:  deviceID,
+		deviceauth.HeaderTimestamp: ts,
+		deviceauth.HeaderSignature: deviceauth.Sign(secret, deviceID, ts, raw),
+	}
+}
+
+func (h *harness) sebHeaders(credential string) map[string]string {
 	// The URL-specific SEB Config Key hash is injected by h.do for edge URLs.
-	_ = clientToken
-	return map[string]string{}
+	// Candidate device credential travels in X-Device-Credential.
+	m := map[string]string{}
+	if credential != "" {
+		m["X-Device-Credential"] = credential
+	}
+	return m
 }
 
 func (h *harness) staffHeaders() map[string]string {
-	m := h.sebHeaders("")
-	m["X-Staff-Token"] = staffToken
-	return m
+	return map[string]string{
+		"X-Staff-ID":    invigilatorID,
+		"X-Staff-Token": invigilatorSecret,
+	}
+}
+
+func (h *harness) operatorHeaders() map[string]string {
+	return map[string]string{
+		"X-Staff-ID":    operatorID,
+		"X-Staff-Token": operatorSecret,
+	}
 }
 
 func decode[T any](t *testing.T, raw []byte) T {
@@ -220,10 +290,10 @@ type candidate struct {
 }
 
 type candidateDisk struct {
-	SittingID   string                     `json:"sitting_id"`
-	ClientToken string                     `json:"client_token"`
-	Epoch       int64                      `json:"epoch"`
-	AckSeq      int64                      `json:"ack_seq"`
+	SittingID   string                      `json:"sitting_id"`
+	ClientToken string                      `json:"client_token"`
+	Epoch       int64                       `json:"epoch"`
+	AckSeq      int64                       `json:"ack_seq"`
 	Operations  []contracts.AnswerOperation `json:"operations"`
 }
 
@@ -277,7 +347,7 @@ func (c *candidate) authenticate(code string) {
 		c.t.Fatalf("authenticate status %d: %s", status, string(body))
 	}
 	resp := decode[domain.AuthenticateResponse](c.t, body)
-	c.clientToken = resp.ClientToken
+	c.clientToken = resp.DeviceCredential
 	c.epoch = resp.Epoch
 	c.persist()
 }
@@ -287,7 +357,7 @@ func (c *candidate) authenticate(code string) {
 // of server and journal.
 func (c *candidate) resume() contracts.SittingSyncState {
 	c.t.Helper()
-	status, body := c.h.do(http.MethodGet, c.h.edgeURL()+"/api/v1/sittings/"+c.sittingID, nil, c.h.sebHeaders(""))
+	status, body := c.h.do(http.MethodGet, c.h.edgeURL()+"/api/v1/sittings/"+c.sittingID, nil, c.h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		c.t.Fatalf("resume status %d: %s", status, string(body))
 	}
@@ -351,7 +421,7 @@ func (c *candidate) flush() (contracts.AnswerAck, int) {
 		ClientToken: c.clientToken, Operations: pending,
 	}
 	status, body := c.h.do(http.MethodPost, c.h.edgeURL()+"/api/v1/sittings/"+c.sittingID+"/answers",
-		batch, c.h.sebHeaders(""))
+		batch, c.h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		c.t.Logf("flush failed status=%d body=%s", status, string(body))
 		return contracts.AnswerAck{}, status
@@ -371,7 +441,7 @@ func (c *candidate) sendEvent(ev contracts.EventEnvelope) contracts.EventAck {
 		ClientToken: c.clientToken, Events: []contracts.EventEnvelope{ev},
 	}
 	status, body := c.h.do(http.MethodPost, c.h.edgeURL()+"/api/v1/sittings/"+c.sittingID+"/events",
-		batch, c.h.sebHeaders(""))
+		batch, c.h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		c.t.Fatalf("send event status %d: %s", status, string(body))
 	}
@@ -385,7 +455,7 @@ func (c *candidate) submit() contracts.Receipt {
 		ClientToken: c.clientToken, FinalSeq: c.nextSeq - 1, ClientTime: contracts.UTCNow(),
 	}
 	status, body := c.h.do(http.MethodPost, c.h.edgeURL()+"/api/v1/sittings/"+c.sittingID+"/submit",
-		req, c.h.sebHeaders(""))
+		req, c.h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		c.t.Fatalf("submit status %d: %s", status, string(body))
 	}

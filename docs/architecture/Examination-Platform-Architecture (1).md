@@ -300,7 +300,7 @@ The edge database must be configured to flush on commit. The power test also has
 ### 11.3 Resume and transfer
 
 - After a restart, the client first asks the server for the highest committed `seq`, replays journal entries above it, then numbers new operations after the highest of either.
-- "Same client" is proven by a client token that survived the restart. Without it, the restart is treated as a transfer, with invigilator approval and a new epoch.
+- "Same client" is proven by a client token that survived the restart. Without it, the restart is treated as a transfer, with invigilator approval and a new epoch. **Wave 1 clarification (implemented at synthetic scope):** this surviving token is the opaque per-device `device_credential` issued once by `POST /api/v1/sittings/authenticate` (stored on edge only as a SHA-256 hash in `device_credentials` bound to `(sitting_id, epoch)`; kept by `DurableJournal` in `snapshot.client_token` in `localStorage` key `apex.journal.v1.<sitting_id>` and sent in the `X-Device-Credential` header on sync/answers/submit/events — never in body `client_token` as an authenticator). Re-entering the sitting code after issuance is refused (`403 TRANSFER_REQUIRED`), an unknown/absent credential gets `403 FORBIDDEN`, and only invigilator `POST /sittings/{id}/transfer` revokes the old credential and issues a new epoch + credential.
 - Moving to another computer requires invigilator approval. The server raises the epoch and rejects the old one.
 - Rejected operations from an old epoch are kept in a quarantine log for a person to inspect. They never overwrite newer work.
 
@@ -427,17 +427,17 @@ Delivery may be delayed, duplicated or out of order. Versioned JSON Schema files
 
 ## 15. Interfaces
 
-| Endpoint (under `/api/v1`) | Use |
-|---|---|
-| `POST /sittings/authenticate` | Start with sitting code |
-| `GET /sittings/{id}` | State, content, saved answers |
-| `POST /sittings/{id}/answers` | Batch of answer operations |
-| `POST /sittings/{id}/submit` | Submit and receive receipt |
-| `POST /sittings/{id}/events` | Technical events and heartbeat |
-| `POST /sittings/{id}/transfer` | Invigilator approves a new client |
-| `GET /exam-sessions/{id}/status` | Dashboard snapshot |
-| `POST /edge/sync` | Edge to central |
-| `POST /integrations/results` | Controlled result transfer |
+| Endpoint (under `/api/v1`) | Use | Foundation implementation & auth status (Wave 1, 2026-12-29) |
+|---|---|---|
+| `POST /sittings/authenticate` | Start with sitting code | Implemented (edge HTTP): SEB Config Key check; offline code lookup with edge-clock `deadline_at` and non-terminal checks; returns 6 keys incl. one-time `device_credential`; replay -> 403 `TRANSFER_REQUIRED`. Package-signed codes not yet built. |
+| `GET /sittings/{id}` | State, content, saved answers | Implemented (`SyncState`): SEB Config Key + active `X-Device-Credential` required; returns state/answers/receipt (`sitting-sync-state`). Question/exam **content** delivery is **not** in `sitting-sync-state` yet (gated). |
+| `POST /sittings/{id}/answers` | Batch of answer operations | Implemented: SEB Config Key + `X-Device-Credential` (`answer-batch` -> `answer-ack`); stale known credential quarantined with `TRANSFER_REQUIRED`/`stale_*` and no overwrite; unknown credential 403. |
+| `POST /sittings/{id}/submit` | Submit and receive receipt | Implemented: SEB Config Key + active `X-Device-Credential` and `ack_seq >= final_seq` (`submit-request` -> `receipt`); idempotent by `sitting_id`. |
+| `POST /sittings/{id}/events` | Technical events and heartbeat | Implemented: SEB Config Key + `X-Device-Credential`; S-03 tenant/session/sitting mismatch -> whole-batch 400 rollback; unknown `schema_version` (matching/omitted tenant fields) quarantined verbatim; no `violation` category. |
+| `POST /sittings/{id}/transfer` | Invigilator approves a new client | Implemented on edge: named `invigilator` `X-Staff-Token` + `X-Staff-ID` (or matching body `staff_id`) and non-blank `reason`; returns `transfer-response` (`staff_id`, `reason`, non-secret `client_token` ref, one-time `device_credential`); `staff_audit` written. |
+| `GET /exam-sessions/{id}/status` | Dashboard snapshot | **Not implemented** (pilot/dashboard scope, gated). Also on edge: `POST /edge/sessions/{id}/close` and `/purge` (operator role + reason, `staff_audit`), `POST /edge/sync/now` (staff role), `GET /healthz`, `/seb-check`. `Finalize` is domain-only (no HTTP route). |
+| `POST /edge/sync` | Edge to central | Implemented on central stub (SQLite, not yet PostgreSQL): bearer `AuthToken` + per-device HMAC-SHA256 (`X-Edge-Device-ID`/`X-Edge-Timestamp`/`X-Edge-Signature`, `<=5 min` skew, active `edge_devices` row) + HTTPS in non-dev mode; body `sync-batch` -> `sync-ack` (per-item isolation, `sync_id` 409 reuse protection, `invalid_payload` on transfers carrying `device_credential` or missing `staff_id`/`reason`). Also on central: `GET /api/v1/inspect/sittings/{id}` (bearer or named staff `X-Staff-Token`, audited in `audit_log`). |
+| `POST /integrations/results` | Controlled result transfer | **Not implemented** (gated MOCK export/stub receiver only, ADR 008). |
 
 REST for commands and queries; WebSocket for dashboard updates, with polling as a fallback.
 
@@ -563,6 +563,8 @@ apex/                     (C:\HOME\apex)
 ## 23. Build order
 
 **Current scope (Decided):** contracts for answer operations, receipts, the event envelope and epochs, tested in Go and TypeScript; the durability core with a harness for automated failure tests; an early check in real SEB over HTTPS (journal and client token survival after restart or power cut, Config Key verification, camera permission); and the edge-to-central outbox against a stub central. **Stop and report after this.** No pilot features yet. Frame contracts and the Python camera prototype come later.
+
+**Wave 1 pre-gate security hardening status (2026-12-29, synthetic scope):** the user-authorized Wave 1 slice (`S-01`–`S-08` in `docs/engineering-plan.md`) is implemented and passes automated Go/TypeScript release gates on loopback/synthetic fixtures: hashed per-device `device_credential` offline auth and `X-Device-Credential` transport, event tenant/session binding, fail-closed non-dev startup (TLS, SEB Config Key, named staff accounts) before DB creation, per-device HMAC-signed HTTPS edge→central sync with device revocation, named invigilator/operator roles with `staff_audit` surviving purge, `transfer-response` `staff_id`/`reason` parity without credential leakage (even in central quarantine), and log/error redaction plus authenticated, audited `/inspect`. **This does not close step 2a or step 4 above:** real SEB over trusted HTTPS on Mnara/target Windows laptops and physical Q1 power-loss trials remain **unexecuted / pending**, Path A still holds, and all 10 privacy items and all 12 Mnara §27 survey items remain **OPEN**.
 
 | Step | Deliverable | Exit condition |
 |---|---|---|

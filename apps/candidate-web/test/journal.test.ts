@@ -35,7 +35,7 @@ describe('durable candidate journal', () => {
     const j = new DurableJournal(disk, SITTING, utcNow);
     j.adoptAuthentication({
       sitting_id: SITTING, exam_session_id: '33333333-3333-4333-8333-333333333333',
-      client_token: TOKEN, epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
+      device_credential: TOKEN, epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
     });
     j.recordAnswer(Q1, 'first full value');
     j.applyAck(ack(1));
@@ -60,7 +60,7 @@ describe('durable candidate journal', () => {
     const j = new DurableJournal(disk, SITTING, utcNow);
     j.adoptAuthentication({
       sitting_id: SITTING, exam_session_id: '33333333-3333-4333-8333-333333333333',
-      client_token: TOKEN, epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
+      device_credential: TOKEN, epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
     });
     j.recordAnswer(Q1, 'old-client-1');
     j.recordAnswer(Q2, 'old-client-2');
@@ -84,7 +84,7 @@ describe('durable candidate journal', () => {
     const j = new DurableJournal(disk, SITTING, utcNow);
     j.adoptAuthentication({
       sitting_id: SITTING, exam_session_id: '33333333-3333-4333-8333-333333333333',
-      client_token: TOKEN, epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
+      device_credential: TOKEN, epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
     });
     j.recordAnswer(Q1, 'typed during outage');
     const v = loadValidator();

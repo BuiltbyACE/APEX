@@ -68,9 +68,9 @@ export class DurableJournal {
   get submissionReceipt(): Receipt | null { return this.snapshot.receipt ?? null; }
   get hasClientToken(): boolean { return /^[0-9a-fA-F-]{36}$/.test(this.snapshot.client_token); }
 
-  /** Persists the client token returned by the server (same-client proof). */
+  /** Persists the device credential returned by the server (resume proof). */
   adoptAuthentication(resp: AuthenticateResponse): void {
-    this.snapshot.client_token = resp.client_token;
+    this.snapshot.client_token = resp.device_credential;
     this.snapshot.epoch = resp.epoch;
     this.persist();
   }

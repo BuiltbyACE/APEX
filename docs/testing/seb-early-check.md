@@ -53,9 +53,22 @@ subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.1.50
 
 openssl x509 -req -in "$certDir\edge.csr" -CA "$certDir\ca.crt" -CAkey "$certDir\ca.key" `
   -CAcreateserial -out "$certDir\edge.crt" -days 30 -sha256 -extfile "$certDir\edge.ext"
+
+# Stub central also serves HTTPS in default non-dev mode (Wave 1 S-04). Give it its
+# own certificate signed by the same test CA with localhost + 127.0.0.1 SANs.
+openssl req -newkey rsa:3072 -nodes -sha256 `
+  -keyout "$certDir\central.key" -out "$certDir\central.csr" `
+  -subj "/CN=apex-central-local"
+
+@"
+subjectAltName=DNS:localhost,IP:127.0.0.1
+"@ | Set-Content "$certDir\central.ext"
+
+openssl x509 -req -in "$certDir\central.csr" -CA "$certDir\ca.crt" -CAkey "$certDir\ca.key" `
+  -CAcreateserial -out "$certDir\central.crt" -days 30 -sha256 -extfile "$certDir\central.ext"
 ```
 
-`ca.key` and `edge.key` are private keys and must never enter the repository.
+`ca.key`, `edge.key` and `central.key` are private keys and must never enter the repository (`.gitignore` excludes `*.key` and `*.crt`).
 
 ## 4. Trust the certificate in SEB
 
@@ -87,24 +100,55 @@ A certificate warning in SEB is a **FAIL** — `window.isSecureContext` and came
 
 Real SEB computes `X-SafeExamBrowser-ConfigKeyHash = SHA256(absolute request URL without fragment + Config Key)` (lowercase hex). The SEB 3.3.2+ Windows JS API exposes `SafeExamBrowser.security.configKey` = `SHA256(page URL without fragment + Config Key)`. The page forwards that value in `X-Apex-SEB-Config-Key` **and declares the exact page URL it was calculated from** in `X-Apex-SEB-Page-URL` (`location.href.split('#')[0]`). The edge verifies `X-Apex-SEB-Config-Key` against `ConfigKeyHash(X-Apex-SEB-Page-URL, pinned key)` and requires the declared page URL to be same-origin with the API request. A missing, wrong or URL-mismatched value returns HTTP 403. `backend/tests/durability_test.go::TestJSAPIConfigKeyVerifiedAgainstPageURL` proves this against an independent SHA-256 vector and 9 live request cases.
 
-## 6. Start the stub central and the TLS edge
+## 6. Start the stub central and the TLS edge (non-dev, HTTPS + HMAC)
 
-Run from `C:\HOME\apex\backend` in two PowerShell terminals:
+Both binaries default to `DevMode = false` (Wave 1 `S-04`) and **validate config before creating any SQLite DB file**. In non-dev mode:
+
+- **Central** refuses to start without a non-empty `-auth-token`, a loadable `-tls-cert`/`-tls-key` pair, and serves **HTTPS only** (`ListenAndServeTLS`). It enforces bearer + per-device HMAC + active non-revoked `edge_devices` rows on `POST /api/v1/edge/sync`. Pass `-edge-devices` (JSON map `edge_device_id` -> HMAC secret) or `$env:APEX_EDGE_DEVICES` so central loads device secrets via `ConfigureDeviceSecret` at startup (which never clears an existing `revoked_at`).
+- **Edge** refuses to start without `-seb-config-key`, a loadable `-tls-cert`/`-tls-key` pair, and named `-staff-credentials` (or `$env:APEX_STAFF_CREDENTIALS`, JSON map `staff_id` -> `{"secret","role","institution_id"}`) containing **at least one `invigilator` and one `operator`** (valid roles only, non-empty IDs/secrets). `-staff-token` is **rejected** in non-dev mode. When `-central-url` is set it must be `https://` and `-edge-device-id` + `-edge-device-secret` must be non-empty. Omitting `-central-url` is allowed (edge runs without central sync — the local `/seb-check` probe still works).
+
+> **Why the commands below use `$env:` for JSON blobs:** Windows PowerShell 5.1 can mangle embedded double quotes when passing JSON literals as native command-line arguments to `go run` / `.exe`. Both binaries read `APEX_STAFF_CREDENTIALS`, `APEX_EDGE_DEVICES` and `APEX_EDGE_DEVICE_SECRET` from the environment directly, which avoids that quoting trap completely.
+
+> **Trust note for edge→central HTTPS:** `seb-check` itself only needs SEB to trust `edge.crt` (§4). For edge's background outbox sender to trust `central.crt` over `https://localhost:8444` too, `ca.crt` must be in the **Windows Root certificate store** of this machine (§4 option 1: `Import-Certificate -FilePath "$env:USERPROFILE\apex-certs\ca.crt" -CertStoreLocation Cert:\LocalMachine\Root`, run as Administrator), because Go's HTTP client uses the OS root pool and never skips certificate verification. If you deliberately do **not** import `ca.crt` into Windows Root (e.g. you used §4 option 2 only), omit `-central-url` / `-edge-device-secret` from the edge command below and start central standalone (or with `-dev` only for a throwaway non-candidate loopback check) so edge does not attempt HTTPS sync to a CA it does not trust. Never disable TLS verification.
+
+Before starting, remove any stale SQLite files from earlier runs if you want a clean database (SQLite WAL/SHM files included):
 
 ```powershell
-go run ./cmd/central -auth-token test-central-token -db "$env:TEMP\apex-central.sqlite"
+Remove-Item "$env:TEMP\apex-central.sqlite*" -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:TEMP\apex-edge.sqlite*" -Force -ErrorAction SilentlyContinue
 ```
 
+**Terminal 1 — central (non-dev HTTPS on `:8444`):** run from `C:\HOME\apex\backend`:
+
 ```powershell
+cd C:\HOME\apex\backend
+$certDir = Join-Path $env:USERPROFILE 'apex-certs'
+$env:APEX_EDGE_DEVICES = '{"edge-check-1":"test-edge-device-secret"}'
+# Optional: named staff accounts allowed to read central /inspect with an audit row.
+$env:APEX_STAFF_CREDENTIALS = '{"operator-1":{"secret":"test-operator-secret","role":"operator","institution_id":""}}'
+go run ./cmd/central -addr :8444 -db "$env:TEMP\apex-central.sqlite" `
+  -tls-cert "$certDir\central.crt" -tls-key "$certDir\central.key" `
+  -auth-token test-central-token
+```
+
+**Terminal 2 — edge (non-dev HTTPS on `:8443`):** run from `C:\HOME\apex\backend`:
+
+```powershell
+cd C:\HOME\apex\backend
 $certDir = Join-Path $env:USERPROFILE 'apex-certs'
 $CONFIG_KEY = '<paste 64-char Config Key from SEB Config Tool>'
+# Named staff accounts on edge (no -staff-token allowed in non-dev). JSON via env var:
+$env:APEX_STAFF_CREDENTIALS = '{"invigilator-1":{"secret":"test-invigilator-secret","role":"invigilator","institution_id":""},"operator-1":{"secret":"test-operator-secret","role":"operator","institution_id":""}}'
+$env:APEX_EDGE_DEVICE_SECRET = 'test-edge-device-secret'
 go run ./cmd/edge -addr :8443 -db "$env:TEMP\apex-edge.sqlite" `
   -tls-cert "$certDir\edge.crt" -tls-key "$certDir\edge.key" `
   -seb-config-key $CONFIG_KEY `
   -seb-check-html C:\HOME\apex\apps\candidate-web\seb-check.html `
-  -staff-token test-staff-token `
-  -central-url http://127.0.0.1:8081 -central-token test-central-token
+  -edge-device-id edge-check-1 `
+  -central-url https://localhost:8444 -central-token test-central-token
 ```
+
+Both processes log JSON to stdout through the `logsafe` redacting handler (`error` values are logged only as Go `error_type`, never error message bodies). Expect `central listening` with `tls=true, dev_mode=false` and edge listening on `:8443` without a `DEV MODE ENABLED` warning.
 
 The edge serves `/seb-check` and `/seb-probe.js` from the directory of `-seb-check-html`, both under the same Config Key check. Optional PowerShell check of the Config Key hash:
 
@@ -114,7 +158,28 @@ $bytes = [Text.Encoding]::UTF8.GetBytes($url + $CONFIG_KEY)
 $hash = -join ([Security.Cryptography.SHA256]::HashData($bytes) | ForEach-Object { $_.ToString('x2') })
 ```
 
-`/api/v1/seb-check` JSON also returns `expected_config_key_hash` for the exact URL it received.
+`/api/v1/seb-check` JSON also returns `expected_config_key_hash` for the exact URL it received. Edge `GET /healthz` is unauthenticated liveness returning `status`, `pending_outbox`, `oldest_unsynced_age_seconds` and `server_time` (all JSON responses carry `Cache-Control: no-store`).
+
+### What `/seb-check` does and does not call (important for interpreting `client_token`)
+
+- `/seb-check` is a **local storage probe**: it writes and inspects a known synthetic snapshot in `localStorage` (key `apex.journal.v1.00000000-0000-4000-8000-000000000001`) and IndexedDB `apex-seb-survival-v1` (`durability: 'strict'`). It does **not** call `authenticate`, `answers`, `submit`, `events` or `GET /sittings/{id}` and needs **no sitting row and no sitting code** provisioned in the edge DB. Its only network call after page load is `GET /api/v1/seb-check` (with the SEB Config Key header or JS API headers) to render the Config Key verification banner.
+- The `client_token` field shown in the probe report is a **synthetic probe value** (`44444444-4444-4444-8444-444444444444` from `seb-probe.js`), written only to test whether storage survives restart/power loss. In a real candidate session `DurableJournal` stores the server-issued `device_credential` in that same `snapshot.client_token` field name for storage-format compatibility — that field name is **not** a server credential type by itself.
+
+### If you also exercise the sitting API manually (outside `/seb-check`)
+
+- Candidate calls (`GET /api/v1/sittings/{id}`, `POST .../answers`, `.../submit`, `.../events`) require **both** the SEB Config Key header and header **`X-Device-Credential: <device_credential>`**. `device_credential` comes only from a first successful `POST /api/v1/sittings/authenticate` (`{"sitting_code":"..."}` against a provisioned, unexpired, non-terminal sitting with no active credential yet) or from a new edge HTTP `Transfer` response. Body `client_token` is a required UUID in v1 schemas but is **never** used to authenticate. Code re-entry after issuance returns `403 TRANSFER_REQUIRED`.
+- Staff calls use headers `X-Staff-Token: <named account secret>` and `X-Staff-ID: <matching staff_id>`:
+  - `POST /api/v1/sittings/{id}/transfer`: `invigilator` role; body `{"transfer_id","sitting_id","staff_id","reason"}` with `staff_id` equal to `X-Staff-ID` and non-blank `reason`. Returns `transfer-response` including `staff_id`, `reason`, non-secret `client_token` UUID ref and one-time `device_credential`.
+  - `POST /api/v1/edge/sessions/{id}/close` and `POST /api/v1/edge/sessions/{id}/purge`: `operator` role; body `{"reason":"..."}` (non-blank).
+  - `POST /api/v1/edge/sync/now`: `invigilator` **or** `operator` role. On central sync failure returns `502 {"error":"central sync failed"}`.
+  - `Finalize` has **no HTTP route** (`/finalize` returns 404).
+
+### CLI flags and non-dev `ValidateConfig` reference (Wave 1)
+
+- `cmd/edge`: `-dev` (or `APEX_DEV_MODE=1`), `-addr` (default `:8080`), `-db`, `-contracts`, `-staff-token` (`APEX_STAFF_TOKEN`, **dev only**), `-staff-credentials` (`APEX_STAFF_CREDENTIALS`), `-central-url` (`APEX_CENTRAL_URL`), `-central-token` (`APEX_CENTRAL_TOKEN`), `-edge-device-id` (default `edge-1`), `-edge-device-secret` (`APEX_EDGE_DEVICE_SECRET`), `-seb-config-key` (`APEX_SEB_CONFIG_KEY`), `-seb-check-html`, `-sync-interval` (default `5s`, `0` disables background sync ticker), `-tls-cert`, `-tls-key`.
+- `cmd/central`: `-dev` (or `APEX_DEV_MODE`), `-addr` (default `:8081`), `-db`, `-contracts`, `-auth-token` (`APEX_CENTRAL_TOKEN`), `-tls-cert`, `-tls-key`, `-staff-credentials` (`APEX_STAFF_CREDENTIALS`, used for `/inspect` staff auth), `-edge-devices` (`APEX_EDGE_DEVICES`, JSON map `edge_device_id` -> HMAC secret loaded via `ConfigureDeviceSecret`).
+- Non-dev `edge.ValidateConfig` requires: non-blank `SEBConfigKey`; non-blank and loadable `TLSCertPath`/`TLSKeyPath`; `StaffToken == ""`; `StaffCredentials` non-empty IDs/secrets with roles only `invigilator`/`operator` and at least one of each; and if `CentralURL != ""`, `https` scheme with host plus non-blank `EdgeDeviceID` and `EdgeDeviceSecret`. Non-dev `central.ValidateConfig` requires non-blank `AuthToken` and loadable `TLSCertPath`/`TLSKeyPath`.
+- **Development fallback (not for this SEB check):** `-dev` / `APEX_DEV_MODE=1` skips non-dev `ValidateConfig` restrictions, permits plain HTTP `CentralURL` and shared `StaffToken`, and permits HMAC-free central sync when central is also in `DevMode` — and logs a loud `DEV MODE ENABLED` warning. If `SEBConfigKey` is set even in `-dev`, edge still verifies it; if `SEBConfigKey` is empty, `verifySEB` allows requests **only** in `DevMode` (never use an empty key for any SEB gate measurement — the Config Key row would say `NOT ENFORCED` and fail the check). Do **not** use `-dev` for the step-7 gate runs above; the non-dev commands in this section are the reference setup.
 
 ## 7. Run the check inside SEB
 
@@ -205,7 +270,7 @@ For each interruption, record the **delay between write completion and the cut**
 
 Paste the raw JSON from **Inspect what survived** for every trial (in the table or a dated log such as `docs/testing/seb-results-YYYYMMDD.md`). A backend passes Q1 only if **every** trial at the tested delays passes.
 
-## 8. Which SEB settings erase the journal and client token
+## 8. Which SEB settings erase the journal and device credential
 
 Both `localStorage` and IndexedDB live in the SEB browser profile under **`%LOCALAPPDATA%\SafeExamBrowser\`**, scoped to the exact origin (`scheme://host:port`). They are erased by:
 
@@ -216,13 +281,20 @@ Both `localStorage` and IndexedDB live in the SEB browser profile under **`%LOCA
 - deleting `%LOCALAPPDATA%\SafeExamBrowser\` or `%APPDATA%\SafeExamBrowser\`, uninstalling/reinstalling SEB, or changing the origin (host, port or HTTP → HTTPS),
 - browser "clear site data" if the user is allowed to reach it.
 
-When storage is cleared, the client cannot prove it is the same client: the edge returns `TRANSFER_REQUIRED` and a new epoch + client token require invigilator approval (`POST /api/v1/sittings/{id}/transfer`), with the old client's writes quarantined.
+In the `/seb-check` probe this erases the synthetic probe record (`client_token: 44444444-...`) — that is exactly what the cleared-storage columns report. In a real candidate session, erasing browser storage erases both the journal and the persisted `device_credential`.
+
+**Real edge behavior when a device credential is missing or revoked (Wave 1 `S-01`):**
+- Normal resume after an SEB restart uses the **persisted `device_credential` in `X-Device-Credential`** (not by re-entering the sitting code). Re-entering the sitting code after a credential already exists for the active epoch returns `403 TRANSFER_REQUIRED` with no credential.
+- A **missing or unknown (never-issued) credential** — e.g. after storage was cleared and the client cannot present its old credential, or after presenting a made-up UUID — gets **HTTP 403 `FORBIDDEN`** on candidate endpoints with **0 rows written and 0 quarantine rows** (not `TRANSFER_REQUIRED`, because the edge cannot distinguish an unknown credential from an attack and never leaks sitting state).
+- A **known but revoked / old-epoch credential** for this sitting (i.e. the edge already rotated the credential during a prior transfer, and this old laptop still holds its old credential) gets `403 TRANSFER_REQUIRED` on `SyncState`/`Submit`, HTTP 200 `AnswerAck` `status="TRANSFER_REQUIRED"` with `stale_epoch`/`stale_client` quarantine on `IngestAnswers` for a non-terminal sitting, and `stale_client` quarantine on `IngestEvents` — never applied to committed answers.
+- Obtaining a new epoch and a new `device_credential` always requires **invigilator-approved** `POST /api/v1/sittings/{id}/transfer` (`invigilator` `X-Staff-Token` + `X-Staff-ID`, body `staff_id` matching, non-blank `reason`). The server revokes old credentials, bumps `epoch`, keeps `highest_committed_seq`, returns the new `device_credential` once in the HTTP transfer response and syncs the transfer record (`staff_id`/`reason`, no credential) to central.
 
 ## 9. Automated coverage already run here
 
 - `apps/candidate-web/test/seb-survival.test.ts` (4 tests, real `fsync`'d file storage): known token + two known entries, exact survival reports for clean reopen, fresh OS process with no graceful shutdown (kill), simulated power loss with RAM discarded, and cleared storage (`TRANSFER_REQUIRED`).
 - `apps/candidate-web/test/seb-probe.test.ts` (5 tests, in-memory IDB double): both `localStorage` and IndexedDB `durability: 'strict'` probes, exact survival fields, delay recording, and cleared-backend loss reports.
-- `apps/candidate-web/test/journal.test.ts`: client-token loss, resume numbering, no false `Saved`, camera stream discarded.
+- `apps/candidate-web/test/journal.test.ts`: local journal reaction to a `TRANSFER_REQUIRED` ack (`applyAck` -> `saveState`), resume numbering, no false `Saved`, camera stream discarded.
+- `backend/tests/security_test.go` (16 top-level `TestS01`–`TestS08` suites, synthetic/loopback scope): device credential issuance/rotation/expiry and credential-header auth, S-03 whole-batch 400 tenant/session binding and cross-institution staff denial, fail-closed non-dev config and real binary startup before DB creation, per-device HMAC + `edge_devices` revocation and non-dev TLS sync, named staff roles/`staff_audit` surviving purge, central transfer `staff_id`/`reason` + `invalid_payload` parity (and stripping `device_credential` from quarantine), `logsafe` redaction, safe error bodies, `/healthz` metrics, `no-store` and authenticated/audited `/inspect`. **These prove software behavior only — not Q1 power loss in SEB.**
 - `backend/tests/durability_test.go::TestJSAPIConfigKeyVerifiedAgainstPageURL`: independent SHA-256 vector + 9 live cases proving JS API Config Key verification against the declared page URL (including fragment removal, query/path changes, wrong origin, missing page URL, wrong Config Key, and standard header control).
 - `backend/tests/durability_test.go::TestSEBCheckPageServesProbeModule`: `/seb-check` and `/seb-probe.js` served and Config Key enforced.
 - `backend/tests/durability_test.go::TestConfigKeyAndStaffAuthorization`: real URL-hashed `X-SafeExamBrowser-ConfigKeyHash` (missing/wrong = 403, correct = 200) and JS API fallback.

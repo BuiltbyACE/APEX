@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"apex/backend/internal/contracts"
+	"apex/backend/internal/deviceauth"
 	"apex/backend/internal/domain"
 	"apex/backend/internal/store"
 )
@@ -64,22 +65,23 @@ func (s *Sender) SendOnce(ctx context.Context) (int, error) {
 	sentIDs := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		items = append(items, contracts.SyncItem{
-			OutboxID:  r.OutboxID,
-			ItemType:  r.ItemType,
-			DedupKey:  r.DedupKey,
-			Payload:   r.Payload,
+			OutboxID: r.OutboxID,
+			ItemType: r.ItemType,
+			DedupKey: r.DedupKey,
+			Payload:  r.Payload,
 		})
 		sentIDs[r.OutboxID] = true
 	}
+	nowStr := s.Service.Now()
 	batch := contracts.SyncBatch{
 		SyncID:        uuid.NewString(),
 		EdgeDeviceID:  s.Config.EdgeDeviceID,
 		ExamSessionID: sessionID,
-		SentAt:        contracts.UTCNow(),
+		SentAt:        nowStr,
 		Items:         items,
 	}
 	if err := s.V.Validate("sync-batch", batch); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("outbox batch failed schema validation")
 	}
 	body, err := json.Marshal(batch)
 	if err != nil {
@@ -90,22 +92,32 @@ func (s *Sender) SendOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+s.Config.CentralToken)
+	if s.Config.CentralToken != "" {
+		req.Header.Set("Authorization", "Bearer "+s.Config.CentralToken)
+	}
+	if s.Config.EdgeDeviceSecret != "" {
+		ts := nowStr
+		req.Header.Set(deviceauth.HeaderDeviceID, batch.EdgeDeviceID)
+		req.Header.Set(deviceauth.HeaderTimestamp, ts)
+		req.Header.Set(deviceauth.HeaderSignature, deviceauth.Sign(s.Config.EdgeDeviceSecret, batch.EdgeDeviceID, ts, body))
+	}
 	resp, err := s.HTTP.Do(req)
 	if err != nil {
-		return 0, err
+		// Fixed message: never surface URLs or response bodies from http.Client.
+		return 0, fmt.Errorf("central sync request failed")
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("central sync response read failed")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("central sync returned %d: %s", resp.StatusCode, string(respBody))
+		// Never include the central response body: it is untrusted and may echo data.
+		return 0, fmt.Errorf("central sync returned %d", resp.StatusCode)
 	}
 	var ack contracts.SyncAck
 	if err := s.V.DecodeJSON("sync-ack", respBody, &ack); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("invalid sync ack from central")
 	}
 	if ack.SyncID != batch.SyncID {
 		return 0, fmt.Errorf("central ack sync_id mismatch")

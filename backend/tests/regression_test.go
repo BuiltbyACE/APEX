@@ -51,9 +51,9 @@ func TestSubmitIdempotencyContract(t *testing.T) {
 	r1 := c.submit()
 	req2 := contracts.SubmitRequest{
 		SubmissionID: uuid.NewString(), SittingID: sittingID, Epoch: 1,
-		ClientToken: token, FinalSeq: 2, ClientTime: contracts.UTCNow(),
+		ClientToken: c.clientToken, FinalSeq: 2, ClientTime: contracts.UTCNow(),
 	}
-	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/submit", req2, h.sebHeaders(""))
+	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/submit", req2, h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		t.Fatalf("submit retry with a different submission_id returned %d, want 200: %s", status, string(body))
 	}
@@ -66,8 +66,8 @@ func TestSubmitIdempotencyContract(t *testing.T) {
 	status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/submit",
 		contracts.SubmitRequest{
 			SubmissionID: uuid.NewString(), SittingID: sittingID, Epoch: 1,
-			ClientToken: token, FinalSeq: 2, ClientTime: contracts.UTCNow(),
-		}, h.sebHeaders(""))
+			ClientToken: c.clientToken, FinalSeq: 2, ClientTime: contracts.UTCNow(),
+		}, h.sebHeaders(c.clientToken))
 	if status != http.StatusOK || decode[contracts.Receipt](t, body) != r1 {
 		t.Fatalf("submit retry after edge restart failed: status=%d body=%s", status, string(body))
 	}
@@ -83,8 +83,8 @@ func TestSubmitIdempotencyContract(t *testing.T) {
 	status, _ = h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingB+"/submit",
 		contracts.SubmitRequest{
 			SubmissionID: r1.SubmissionID, SittingID: sittingB, Epoch: 1,
-			ClientToken: tokenB, FinalSeq: 1, ClientTime: contracts.UTCNow(),
-		}, h.sebHeaders(""))
+			ClientToken: cB.clientToken, FinalSeq: 1, ClientTime: contracts.UTCNow(),
+		}, h.sebHeaders(cB.clientToken))
 	if status != http.StatusConflict {
 		t.Fatalf("reusing submission_id on another sitting returned %d, want 409", status)
 	}
@@ -124,7 +124,7 @@ func TestEventUnknownSchemaVersionQuarantinedWithRawPayload(t *testing.T) {
 		"batch_id": uuid.NewString(), "sitting_id": sittingID, "client_token": token,
 		"events": []any{ev1, ev2},
 	}
-	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/events", batch, h.sebHeaders(""))
+	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/events", batch, h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		t.Fatalf("event batch with schema_version 2 returned %d, want 200: %s", status, string(body))
 	}
@@ -176,7 +176,7 @@ func TestZeroSequenceCursorsAndBlankFinalizeSync(t *testing.T) {
 	c := newCandidate(t, h, sittingID, token, filepath.Join(h.dir, "zero.json"))
 	c.authenticate(code)
 
-	status, body := h.do(http.MethodGet, h.edgeURL()+"/api/v1/sittings/"+sittingID, nil, h.sebHeaders(""))
+	status, body := h.do(http.MethodGet, h.edgeURL()+"/api/v1/sittings/"+sittingID, nil, h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		t.Fatalf("sync state status %d: %s", status, string(body))
 	}
@@ -192,7 +192,7 @@ func TestZeroSequenceCursorsAndBlankFinalizeSync(t *testing.T) {
 			Value: "seq-two-first", ClientTime: contracts.UTCNow(),
 		}},
 	}
-	status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers", gapBatch, h.sebHeaders(""))
+	status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers", gapBatch, h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		t.Fatalf("answers status %d: %s", status, string(body))
 	}
@@ -301,8 +301,12 @@ func TestCentralPoisonAndConflictingItemsIsolated(t *testing.T) {
 		},
 	}
 
-	status, body := h.do(http.MethodPost, h.centralHTTP.URL+"/api/v1/edge/sync", batch,
-		map[string]string{"Authorization": "Bearer " + centralToken})
+	rawBatch, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body := h.doRaw(http.MethodPost, h.centralHTTP.URL+"/api/v1/edge/sync", rawBatch,
+		h.signCentralHeaders(batch.EdgeDeviceID, rawBatch))
 	if status != http.StatusOK {
 		t.Fatalf("central sync batch with poison items returned HTTP %d, want 200: %s", status, string(body))
 	}
@@ -435,8 +439,12 @@ func TestCentralSyncIDReplayChecksBatchIdentity(t *testing.T) {
 		SentAt: contracts.UTCNow(), Items: []contracts.SyncItem{item},
 	}
 	send := func(b contracts.SyncBatch) int {
-		status, _ := h.do(http.MethodPost, h.centralHTTP.URL+"/api/v1/edge/sync", b,
-			map[string]string{"Authorization": "Bearer " + centralToken})
+		raw, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, _ := h.doRaw(http.MethodPost, h.centralHTTP.URL+"/api/v1/edge/sync", raw,
+			h.signCentralHeaders(b.EdgeDeviceID, raw))
 		return status
 	}
 	if s := send(base); s != http.StatusOK {
@@ -477,31 +485,38 @@ func TestOperatorCloseBlocksUnsubmittedSittingsAndSealsSession(t *testing.T) {
 	h := newHarness(t, "")
 	sittingA := uuid.NewString()
 	sittingB := uuid.NewString()
-	h.provision(sittingA, "CODE-CL-A-"+uuid.NewString(), uuid.NewString())
-	h.provision(sittingB, "CODE-CL-B-"+uuid.NewString(), uuid.NewString())
+	codeA := "CODE-CL-A-" + uuid.NewString()
+	codeB := "CODE-CL-B-" + uuid.NewString()
+	h.provision(sittingA, codeA, uuid.NewString())
+	h.provision(sittingB, codeB, uuid.NewString())
 
 	ctx := context.Background()
 	st := h.edgeSrv.Service
+	creds := map[string]string{}
 	for _, id := range []string{sittingA, sittingB} {
-		var tk string
-		if err := st.DB.QueryRowContext(ctx, `SELECT client_token FROM sittings WHERE sitting_id = ?`, id).Scan(&tk); err != nil {
+		code := codeA
+		if id == sittingB {
+			code = codeB
+		}
+		ar, err := st.Authenticate(ctx, code)
+		if err != nil {
 			t.Fatal(err)
 		}
-		_, err := st.IngestAnswers(ctx, contracts.AnswerBatch{
-			BatchID: uuid.NewString(), SittingID: id, Epoch: 1, ClientToken: tk,
+		creds[id] = ar.DeviceCredential
+		_, err = st.IngestAnswers(ctx, contracts.AnswerBatch{
+			BatchID: uuid.NewString(), SittingID: id, Epoch: 1, ClientToken: ar.DeviceCredential,
 			Operations: []contracts.AnswerOperation{{
 				SittingID: id, Epoch: 1, Seq: 1, QuestionID: testQuestion(1), Value: "ans", ClientTime: contracts.UTCNow(),
 			}},
-		})
+		}, ar.DeviceCredential)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	var tkA string
-	_ = st.DB.QueryRowContext(ctx, `SELECT client_token FROM sittings WHERE sitting_id = ?`, sittingA).Scan(&tkA)
+	tkA := creds[sittingA]
 	if _, err := st.Submit(ctx, contracts.SubmitRequest{
 		SubmissionID: uuid.NewString(), SittingID: sittingA, Epoch: 1, ClientToken: tkA, FinalSeq: 1, ClientTime: contracts.UTCNow(),
-	}); err != nil {
+	}, tkA); err != nil {
 		t.Fatal(err)
 	}
 	drainOutbox(t, h)
@@ -509,7 +524,9 @@ func TestOperatorCloseBlocksUnsubmittedSittingsAndSealsSession(t *testing.T) {
 		t.Fatal("expected all outbox rows delivered before close attempt")
 	}
 
-	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/edge/sessions/"+sessionID+"/close", nil, h.staffHeaders())
+	opAuth := domain.StaffAuth{ID: operatorID, Secret: operatorSecret}
+	closeBody := map[string]string{"reason": "operator close after central confirmation"}
+	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/edge/sessions/"+sessionID+"/close", closeBody, h.operatorHeaders())
 	if status != http.StatusConflict {
 		t.Fatalf("close with an unsubmitted sitting returned HTTP %d, want 409: %s", status, string(body))
 	}
@@ -518,7 +535,7 @@ func TestOperatorCloseBlocksUnsubmittedSittingsAndSealsSession(t *testing.T) {
 	if len(unsub) != 1 || unsub[0] != sittingB {
 		t.Fatalf("expected close report to list unsubmitted sitting B, got %v", closeReport["unsubmitted_sittings"])
 	}
-	if err := st.PurgeClosedSession(ctx, sessionID, staffToken); err == nil {
+	if err := st.PurgeClosedSession(ctx, sessionID, opAuth, "attempt purge before close"); err == nil {
 		t.Fatal("PurgeClosedSession succeeded for a session with unsubmitted work")
 	}
 
@@ -528,7 +545,7 @@ func TestOperatorCloseBlocksUnsubmittedSittingsAndSealsSession(t *testing.T) {
 	}
 	drainOutbox(t, h)
 	for attempt := 0; attempt < 2; attempt++ {
-		status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/edge/sessions/"+sessionID+"/close", nil, h.staffHeaders())
+		status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/edge/sessions/"+sessionID+"/close", closeBody, h.operatorHeaders())
 		if status != http.StatusOK {
 			t.Fatalf("close attempt %d after all sittings finalized+synced returned %d: %s", attempt, status, string(body))
 		}
@@ -541,7 +558,7 @@ func TestOperatorCloseBlocksUnsubmittedSittingsAndSealsSession(t *testing.T) {
 			SittingID: sittingA, Epoch: 1, Seq: 2, QuestionID: testQuestion(2), Value: "after-close", ClientTime: contracts.UTCNow(),
 		}},
 	}
-	status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingA+"/answers", batch, h.sebHeaders(""))
+	status, body = h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingA+"/answers", batch, h.sebHeaders(tkA))
 	if status != http.StatusConflict {
 		t.Fatalf("answer write after operator close returned %d, want 409: %s", status, string(body))
 	}
@@ -549,7 +566,7 @@ func TestOperatorCloseBlocksUnsubmittedSittingsAndSealsSession(t *testing.T) {
 		t.Fatalf("expected SESSION_CLOSED error code after close, got %+v", de)
 	}
 
-	if err := st.PurgeClosedSession(ctx, sessionID, staffToken); err != nil {
+	if err := st.PurgeClosedSession(ctx, sessionID, opAuth, "purge after verified close"); err != nil {
 		t.Fatalf("purge after valid close: %v", err)
 	}
 }
@@ -560,23 +577,28 @@ func TestSenderNeverMixesExamSessionsInOneBatch(t *testing.T) {
 	otherSession := uuid.NewString()
 	sittingA := uuid.NewString()
 	sittingB := uuid.NewString()
-	h.provision(sittingA, "CODE-SA-"+uuid.NewString(), uuid.NewString())
-	_, err := h.edgeSrv.Service.ProvisionSitting(context.Background(), sittingB, "CODE-SB-"+uuid.NewString(), otherSession, institution, uuid.NewString(), "")
+	codeA := "CODE-SA-" + uuid.NewString()
+	codeB := "CODE-SB-" + uuid.NewString()
+	h.provision(sittingA, codeA, uuid.NewString())
+	_, err := h.edgeSrv.Service.ProvisionSitting(context.Background(), sittingB, codeB, otherSession, institution, uuid.NewString(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	ctx := context.Background()
-	for _, id := range []string{sittingA, sittingB} {
-		var tk string
-		_ = h.edgeSrv.Service.DB.QueryRowContext(ctx, `SELECT client_token FROM sittings WHERE sitting_id = ?`, id).Scan(&tk)
-		_, err := h.edgeSrv.Service.IngestAnswers(ctx, contracts.AnswerBatch{
-			BatchID: uuid.NewString(), SittingID: id, Epoch: 1, ClientToken: tk,
+	for _, pair := range [][2]string{{sittingA, codeA}, {sittingB, codeB}} {
+		id := pair[0]
+		ar, err := h.edgeSrv.Service.Authenticate(ctx, pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.edgeSrv.Service.IngestAnswers(ctx, contracts.AnswerBatch{
+			BatchID: uuid.NewString(), SittingID: id, Epoch: 1, ClientToken: ar.DeviceCredential,
 			Operations: []contracts.AnswerOperation{
 				{SittingID: id, Epoch: 1, Seq: 1, QuestionID: testQuestion(1), Value: "v1", ClientTime: contracts.UTCNow()},
 				{SittingID: id, Epoch: 1, Seq: 2, QuestionID: testQuestion(2), Value: "v2", ClientTime: contracts.UTCNow()},
 			},
-		})
+		}, ar.DeviceCredential)
 		if err != nil {
 			t.Fatal(err)
 		}

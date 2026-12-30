@@ -173,6 +173,23 @@ var EdgeMigrations = []string{
 		confirmed_hashes TEXT NOT NULL,
 		closed_at TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS device_credentials (
+		credential_hash TEXT PRIMARY KEY,
+		sitting_id TEXT NOT NULL,
+		epoch INTEGER NOT NULL,
+		issued_at TEXT NOT NULL,
+		revoked_at TEXT
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_device_credentials_sitting ON device_credentials(sitting_id, epoch)`,
+	`CREATE TABLE IF NOT EXISTS staff_audit (
+		audit_id TEXT PRIMARY KEY,
+		actor TEXT NOT NULL,
+		role TEXT NOT NULL,
+		action TEXT NOT NULL,
+		target TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`,
 }
 
 var CentralMigrations = []string{
@@ -241,6 +258,20 @@ var CentralMigrations = []string{
 	`CREATE TABLE IF NOT EXISTS sync_batch_requests (
 		sync_id TEXT PRIMARY KEY,
 		request_hash TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS edge_devices (
+		edge_device_id TEXT PRIMARY KEY,
+		secret_hash TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		revoked_at TEXT
+	)`,
+	`CREATE TABLE IF NOT EXISTS audit_log (
+		audit_id TEXT PRIMARY KEY,
+		actor TEXT NOT NULL,
+		action TEXT NOT NULL,
+		target TEXT NOT NULL,
+		institution_id TEXT,
+		created_at TEXT NOT NULL
 	)`,
 }
 

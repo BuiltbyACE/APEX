@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"apex/backend/internal/contracts"
+	"apex/backend/internal/domain"
 	"apex/backend/internal/edge"
 )
 
@@ -71,6 +72,7 @@ func TestG3PowerCutResumeSameAndReplacement(t *testing.T) {
 			journal := filepath.Join(h.dir, "g3-journal.json")
 			c := newCandidate(t, h, sittingID, token, journal)
 			c.authenticate(code)
+			issuedCred := c.clientToken
 
 			for i := 1; i <= 20; i++ {
 				qid := testQuestion((i % 10) + 1)
@@ -92,8 +94,8 @@ func TestG3PowerCutResumeSameAndReplacement(t *testing.T) {
 					t.Fatalf("run %d: lost answer for %s: got %q want %q", run, qid, state.Answers[qid], want)
 				}
 			}
-			if c.epoch != 1 || c.clientToken != token {
-				t.Fatalf("run %d: same-client proof lost: epoch=%d token=%s", run, c.epoch, c.clientToken)
+			if c.epoch != 1 || c.clientToken != issuedCred {
+				t.Fatalf("run %d: same-device credential lost across power cut: epoch=%d", run, c.epoch)
 			}
 
 			// Continue typing after restart with seq after highest of server and journal.
@@ -102,29 +104,38 @@ func TestG3PowerCutResumeSameAndReplacement(t *testing.T) {
 				t.Fatalf("run %d: nextSeq=%d, want 22", run, c.nextSeq)
 			}
 
-			// A SEB instance whose storage was cleared gets a new random client token;
-			// it can no longer prove it is the same client and must be transferred.
+			// A SEB instance whose storage was cleared no longer holds a known device
+			// credential: unknown/never-issued credentials get 403 FORBIDDEN with zero
+			// mutation and zero quarantine (never a silent takeover).
+			quarBefore := edgeQuarantineCount(t, h, sittingID)
 			lostToken := &candidate{t: t, h: h, sittingID: sittingID, clientToken: uuid.NewString(), epoch: 1,
 				journalPath: filepath.Join(h.dir, "g3-lost-token.json"), journal: c.journal, nextSeq: c.nextSeq}
 			ack, status := lostToken.flush()
-			if status != http.StatusOK || ack.Status != "TRANSFER_REQUIRED" {
-				t.Fatalf("run %d: unrecognized client token: status=%d ack=%s want TRANSFER_REQUIRED", run, status, ack.Status)
+			if status != http.StatusForbidden || ack.Status != "" {
+				t.Fatalf("run %d: unknown credential: status=%d ack=%s want HTTP 403 no ack", run, status, ack.Status)
+			}
+			if got := edgeQuarantineCount(t, h, sittingID); got != quarBefore {
+				t.Fatalf("run %d: unknown credential created quarantine rows: before=%d after=%d", run, quarBefore, got)
 			}
 
 			// Replacement computer with invigilator-approved transfer.
 			tr := h.transfer(sittingID, "replacement computer after power cut")
-			if tr.Epoch != 2 || tr.ClientToken == token || tr.HighestCommittedSeq != 21 {
-				t.Fatalf("run %d: unexpected transfer response: %+v", run, tr)
+			if tr.Epoch != 2 || tr.ClientToken == token || tr.HighestCommittedSeq != 21 || tr.DeviceCredential == nil {
+				t.Fatalf("run %d: unexpected transfer response (or missing device_credential): epoch=%d high=%d", run, tr.Epoch, tr.HighestCommittedSeq)
+			}
+			if *tr.DeviceCredential == issuedCred {
+				t.Fatalf("run %d: transfer did not rotate device credential", run)
 			}
 
-			// The old computer returns: its epoch/token writes are rejected and quarantined.
+			// The old computer returns with its now-revoked (known/stale) credential:
+			// HTTP 200 TRANSFER_REQUIRED ack and stale_epoch/stale_client quarantine.
 			oldOps := c.journal[len(c.journal)-2:]
 			oldBatch := contracts.AnswerBatch{
 				BatchID: uuid.NewString(), SittingID: sittingID, Epoch: 1,
-				ClientToken: token, Operations: oldOps,
+				ClientToken: issuedCred, Operations: oldOps,
 			}
 			status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers",
-				oldBatch, h.sebHeaders(""))
+				oldBatch, h.sebHeaders(issuedCred))
 			if status != http.StatusOK {
 				t.Fatalf("run %d: old client request status %d: %s", run, status, string(body))
 			}
@@ -132,13 +143,22 @@ func TestG3PowerCutResumeSameAndReplacement(t *testing.T) {
 			if oldAck.Status != "TRANSFER_REQUIRED" || len(oldAck.Conflicts) == 0 {
 				t.Fatalf("run %d: old client not rejected: %+v", run, oldAck)
 			}
-			if edgeQuarantineCount(t, h, sittingID) == 0 {
-				t.Fatalf("run %d: expected quarantine entries for rejected old-epoch writes", run)
+			for _, cf := range oldAck.Conflicts {
+				if cf.Reason != "stale_epoch" && cf.Reason != "stale_client" {
+					t.Fatalf("run %d: old client conflict reason = %s, want stale_epoch/stale_client", run, cf.Reason)
+				}
+			}
+			if edgeQuarantineCount(t, h, sittingID) <= quarBefore {
+				t.Fatalf("run %d: expected quarantine entries for rejected old-credential writes", run)
+			}
+			// Old credential cannot read sitting state after rotation.
+			if stStatus, _ := h.do(http.MethodGet, h.edgeURL()+"/api/v1/sittings/"+sittingID, nil, h.sebHeaders(issuedCred)); stStatus != http.StatusForbidden {
+				t.Fatalf("run %d: old credential sync-state status=%d, want 403", run, stStatus)
 			}
 
 			replacement := &candidate{
-				t: t, h: h, sittingID: sittingID, clientToken: tr.ClientToken, epoch: tr.Epoch,
-				nextSeq: tr.HighestCommittedSeq + 1,
+				t: t, h: h, sittingID: sittingID, clientToken: *tr.DeviceCredential, epoch: tr.Epoch,
+				nextSeq:     tr.HighestCommittedSeq + 1,
 				journalPath: filepath.Join(h.dir, "g3-replacement.json"),
 			}
 			replacement.resume()
@@ -219,7 +239,7 @@ func TestG10ConflictsQuarantinedNeverOverwrite(t *testing.T) {
 		BatchID: uuid.NewString(), SittingID: sittingID, Epoch: 1,
 		ClientToken: token, Operations: []contracts.AnswerOperation{conflict},
 	}
-	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers", batch, h.sebHeaders(""))
+	status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers", batch, h.sebHeaders(c.clientToken))
 	if status != http.StatusOK {
 		t.Fatalf("conflict status %d: %s", status, string(body))
 	}
@@ -342,11 +362,12 @@ func TestG1G4OutboxSyncDedupAndRetentionGate(t *testing.T) {
 	if edgeOutboxCount(t, h) == 0 {
 		t.Fatal("edge deleted its copy before operator close")
 	}
-	report, err := h.edgeSrv.Service.OperatorClose(context.Background(), sessionID, staffToken)
+	opAuth := domain.StaffAuth{ID: operatorID, Secret: operatorSecret}
+	report, err := h.edgeSrv.Service.OperatorClose(context.Background(), sessionID, opAuth, "close after central hash match")
 	if err != nil || report.ConfirmedHashes[sittingID] != receipt.AnswerHash {
 		t.Fatalf("operator close failed: %+v %v", report, err)
 	}
-	if err := h.edgeSrv.Service.PurgeClosedSession(context.Background(), sessionID, staffToken); err != nil {
+	if err := h.edgeSrv.Service.PurgeClosedSession(context.Background(), sessionID, opAuth, "purge closed session after hash match"); err != nil {
 		t.Fatalf("purge after close: %v", err)
 	}
 	if edgeOutboxCount(t, h) != 0 {
@@ -364,7 +385,8 @@ func TestOperatorCloseBlockedUntilHashesMatch(t *testing.T) {
 	c.authenticate(code)
 	c.typeAnswer(testQuestion(1), "v1", true)
 	c.submit()
-	_, err := h.edgeSrv.Service.OperatorClose(context.Background(), sessionID, staffToken)
+	_, err := h.edgeSrv.Service.OperatorClose(context.Background(), sessionID,
+		domain.StaffAuth{ID: operatorID, Secret: operatorSecret}, "attempt close before hashes match")
 	if err == nil || !strings.Contains(err.Error(), "CONFLICT") {
 		t.Fatalf("expected close to be blocked before sync, got %v", err)
 	}
@@ -390,9 +412,17 @@ func TestG2ClientOffLANNoFalseSaved(t *testing.T) {
 	if len(c.journal) != 2 {
 		t.Fatal("journal lost operation during LAN disconnect")
 	}
-	// Edge itself remains reachable to another client.
-	other := newCandidate(t, h, sittingID, "", filepath.Join(h.dir, "g2-other.json"))
-	if state := other.resume(); state.HighestCommittedSeq != 1 {
+	// Unauthenticated callers cannot read sitting state even while edge is up.
+	if s, _ := h.do(http.MethodGet, h.edgeURL()+"/api/v1/sittings/"+sittingID, nil, h.sebHeaders("")); s != http.StatusForbidden {
+		t.Fatalf("unauthenticated sync-state status=%d, want 403", s)
+	}
+	// Edge itself remains reachable to another authenticated candidate.
+	otherSitting := uuid.NewString()
+	otherCode := "CODE-G2-OTHER-" + uuid.NewString()
+	h.provision(otherSitting, otherCode, uuid.NewString())
+	other := newCandidate(t, h, otherSitting, "", filepath.Join(h.dir, "g2-other.json"))
+	other.authenticate(otherCode)
+	if state := other.resume(); state.HighestCommittedSeq != 0 {
 		t.Fatalf("edge unavailable to other client: %+v", state)
 	}
 
@@ -456,7 +486,7 @@ func TestG7RetriesAndReplayNoDuplicates(t *testing.T) {
 		Operations: []contracts.AnswerOperation{c.journal[0], c.journal[0]},
 	}
 	for i := 0; i < 3; i++ {
-		status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers", batch, h.sebHeaders(""))
+		status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/answers", batch, h.sebHeaders(c.clientToken))
 		if status != http.StatusOK {
 			t.Fatalf("replay status %d: %s", status, string(body))
 		}
@@ -468,7 +498,7 @@ func TestG7RetriesAndReplayNoDuplicates(t *testing.T) {
 		ClientToken: token, FinalSeq: 1, ClientTime: contracts.UTCNow(),
 	}
 	for i := 0; i < 3; i++ {
-		status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/submit", req, h.sebHeaders(""))
+		status, body := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/submit", req, h.sebHeaders(c.clientToken))
 		if status != http.StatusOK {
 			t.Fatalf("submit replay status %d: %s", status, string(body))
 		}
@@ -544,7 +574,7 @@ func TestConfigKeyAndStaffAuthorization(t *testing.T) {
 		t.Fatalf("JS API Config Key fallback returned %d: %s", status, string(resp))
 	}
 	transferReq := contracts.TransferRequest{
-		TransferID: uuid.NewString(), SittingID: sittingID, StaffID: "inv", Reason: "test",
+		TransferID: uuid.NewString(), SittingID: sittingID, StaffID: invigilatorID, Reason: "test",
 	}
 	if status, _ := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sittingID+"/transfer",
 		transferReq, h.sebHeaders("")); status != http.StatusForbidden {

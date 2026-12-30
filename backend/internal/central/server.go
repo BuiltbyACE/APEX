@@ -8,29 +8,70 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
 	"apex/backend/internal/contracts"
+	"apex/backend/internal/deviceauth"
 	"apex/backend/internal/domain"
 	"apex/backend/internal/store"
 )
 
+type Config struct {
+	AuthToken   string
+	TLSCertPath string
+	TLSKeyPath  string
+	DevMode     bool
+}
+
+// ValidateConfig enforces non-dev central startup safety: an explicit bearer
+// token and a valid TLS certificate/key pair are mandatory unless DevMode is set.
+func ValidateConfig(cfg Config) error {
+	if cfg.DevMode {
+		return nil
+	}
+	if strings.TrimSpace(cfg.AuthToken) == "" {
+		return fmt.Errorf("non-dev central startup requires AuthToken")
+	}
+	if strings.TrimSpace(cfg.TLSCertPath) == "" || strings.TrimSpace(cfg.TLSKeyPath) == "" {
+		return fmt.Errorf("non-dev central startup requires TLS cert and key paths")
+	}
+	if _, err := tls.LoadX509KeyPair(cfg.TLSCertPath, cfg.TLSKeyPath); err != nil {
+		return fmt.Errorf("non-dev central startup TLS cert/key invalid")
+	}
+	return nil
+}
+
 type Server struct {
-	DB        *store.DB
-	V         *contracts.Validator
-	AuthToken string
-	Now       func() string
+	DB               *store.DB
+	V                *contracts.Validator
+	AuthToken        string
+	DevMode          bool
+	StaffCredentials map[string]domain.StaffAccount
+	DeviceSecrets    map[string]string
+	deviceMu         sync.RWMutex
+	Now              func() string
 }
 
 func New(db *store.DB, v *contracts.Validator, authToken string) *Server {
-	return &Server{DB: db, V: v, AuthToken: authToken, Now: contracts.UTCNow}
+	return &Server{
+		DB: db, V: v, AuthToken: authToken, Now: contracts.UTCNow,
+		StaffCredentials: map[string]domain.StaffAccount{},
+		DeviceSecrets:    map[string]string{},
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -43,27 +84,152 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+func sha256HexStr(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func secretEqualStr(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
 func (s *Server) checkAuth(r *http.Request) bool {
 	if s.AuthToken == "" {
 		return false
 	}
-	h := r.Header.Get("Authorization")
-	return h == "Bearer "+s.AuthToken
+	return secretEqualStr(r.Header.Get("Authorization"), "Bearer "+s.AuthToken)
+}
+
+// ConfigureDeviceSecret loads a provisioned device secret at startup without
+// clearing a persisted revocation. Use RegisterDevice to explicitly re-admit.
+func (s *Server) ConfigureDeviceSecret(ctx context.Context, id, secret string) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(secret) == "" {
+		return fmt.Errorf("device id and secret are required")
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO edge_devices (edge_device_id, secret_hash, created_at, revoked_at)
+		VALUES (?, ?, ?, NULL)
+		ON CONFLICT(edge_device_id) DO UPDATE SET secret_hash = excluded.secret_hash`,
+		id, sha256HexStr(secret), s.Now()); err != nil {
+		return err
+	}
+	s.deviceMu.Lock()
+	s.DeviceSecrets[id] = secret
+	s.deviceMu.Unlock()
+	return nil
+}
+
+// RegisterDevice registers (or re-enables) an edge device with its secret.
+func (s *Server) RegisterDevice(ctx context.Context, id, secret string) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(secret) == "" {
+		return fmt.Errorf("device id and secret are required")
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO edge_devices (edge_device_id, secret_hash, created_at, revoked_at)
+		VALUES (?, ?, ?, NULL)
+		ON CONFLICT(edge_device_id) DO UPDATE SET secret_hash = excluded.secret_hash, revoked_at = NULL`,
+		id, sha256HexStr(secret), s.Now()); err != nil {
+		return err
+	}
+	s.deviceMu.Lock()
+	s.DeviceSecrets[id] = secret
+	s.deviceMu.Unlock()
+	return nil
+}
+
+// RevokeDevice durably marks the device revoked and removes its cached secret.
+func (s *Server) RevokeDevice(ctx context.Context, id string) error {
+	if _, err := s.DB.ExecContext(ctx, `UPDATE edge_devices SET revoked_at = ? WHERE edge_device_id = ?`, s.Now(), id); err != nil {
+		return err
+	}
+	s.deviceMu.Lock()
+	delete(s.DeviceSecrets, id)
+	s.deviceMu.Unlock()
+	return nil
+}
+
+func (s *Server) deviceSecret(id string) (string, bool) {
+	s.deviceMu.RLock()
+	defer s.deviceMu.RUnlock()
+	sec, ok := s.DeviceSecrets[id]
+	return sec, ok
+}
+
+// verifyDeviceHMAC checks timestamp freshness, registered non-revoked device
+// status, stored secret hash, and HMAC signature in constant time.
+func (s *Server) verifyDeviceHMAC(r *http.Request, raw []byte) (string, int) {
+	devID := r.Header.Get(deviceauth.HeaderDeviceID)
+	ts := r.Header.Get(deviceauth.HeaderTimestamp)
+	sig := r.Header.Get(deviceauth.HeaderSignature)
+	if devID == "" || ts == "" || sig == "" {
+		return "", http.StatusUnauthorized
+	}
+	tStamp, errT := time.Parse(time.RFC3339Nano, ts)
+	tNow, errN := time.Parse(time.RFC3339Nano, s.Now())
+	if errT != nil || errN != nil {
+		return "", http.StatusUnauthorized
+	}
+	skew := tNow.Sub(tStamp)
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > 5*time.Minute {
+		return "", http.StatusUnauthorized
+	}
+	secret, ok := s.deviceSecret(devID)
+	if !ok || secret == "" {
+		return "", http.StatusForbidden
+	}
+	var storedHash string
+	var revoked sql.NullString
+	err := s.DB.QueryRowContext(r.Context(), `SELECT secret_hash, revoked_at FROM edge_devices WHERE edge_device_id = ?`, devID).
+		Scan(&storedHash, &revoked)
+	if err != nil || revoked.Valid || !secretEqualStr(storedHash, sha256HexStr(secret)) {
+		return "", http.StatusForbidden
+	}
+	if !deviceauth.Verify(secret, devID, ts, sig, raw) {
+		return "", http.StatusUnauthorized
+	}
+	return devID, 0
 }
 
 func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
-	if !s.checkAuth(r) {
-		writeError(w, domain.HTTPStatus(domain.NewForbidden("unauthorized")), "unauthorized")
-		return
+	raw := readBody(r)
+	if s.AuthToken != "" || !s.DevMode {
+		if !s.checkAuth(r) {
+			writeError(w, http.StatusForbidden, "unauthorized")
+			return
+		}
+	}
+	headerDeviceID := ""
+	if !s.DevMode {
+		devID, status := s.verifyDeviceHMAC(r, raw)
+		if status != 0 {
+			writeError(w, status, "unauthorized")
+			return
+		}
+		headerDeviceID = devID
 	}
 	var batch contracts.SyncBatch
-	if err := s.V.DecodeJSON("sync-batch", readBody(r), &batch); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := s.V.DecodeJSON("sync-batch", raw, &batch); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid sync batch")
+		return
+	}
+	if !s.DevMode && headerDeviceID != batch.EdgeDeviceID {
+		writeError(w, http.StatusForbidden, "unauthorized")
 		return
 	}
 	ack, err := s.Apply(r.Context(), batch)
 	if err != nil {
-		writeError(w, domain.HTTPStatus(err), err.Error())
+		var de *domain.Error
+		if errors.As(err, &de) {
+			writeError(w, domain.HTTPStatus(err), de.Message)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	writeJSON(w, http.StatusOK, ack)
@@ -77,7 +243,7 @@ func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Apply(ctx context.Context, batch contracts.SyncBatch) (contracts.SyncAck, error) {
 	now := s.Now()
 	if err := s.V.Validate("sync-batch", batch); err != nil {
-		return contracts.SyncAck{}, domain.NewInvalidInput(err.Error())
+		return contracts.SyncAck{}, domain.NewInvalidInput("invalid sync batch")
 	}
 	requestHash, err := batchRequestHash(batch)
 	if err != nil {
@@ -197,8 +363,8 @@ func (s *Server) Apply(ctx context.Context, batch contracts.SyncBatch) (contract
 
 func batchRequestHash(batch contracts.SyncBatch) (string, error) {
 	b, err := canonicalBytes(struct {
-		EdgeDeviceID  string              `json:"edge_device_id"`
-		ExamSessionID string              `json:"exam_session_id"`
+		EdgeDeviceID  string               `json:"edge_device_id"`
+		ExamSessionID string               `json:"exam_session_id"`
 		Items         []contracts.SyncItem `json:"items"`
 	}{batch.EdgeDeviceID, batch.ExamSessionID, batch.Items})
 	if err != nil {
@@ -394,18 +560,26 @@ func (s *Server) applyItem(ctx context.Context, tx *sql.Tx, item contracts.SyncI
 		return "", dedupKey, err
 
 	case "transfer":
+		// S-07: v1 transfer sync items must carry real staff_id and reason and must
+		// never carry a device_credential (plaintext credentials never sync).
+		// Old v1 payloads lacking staff_id/reason or carrying device_credential are
+		// explicitly rejected as invalid_payload conflicts (never coerced to stub).
 		var tr contracts.TransferResponse
 		if err := s.V.DecodeJSON("transfer-response", payload, &tr); err != nil {
 			return "invalid_payload", item.DedupKey, nil
 		}
+		if tr.DeviceCredential != nil || strings.TrimSpace(tr.StaffID) == "" || strings.TrimSpace(tr.Reason) == "" {
+			return "invalid_payload", item.DedupKey, nil
+		}
 		dedupKey := "transfer:" + tr.TransferID
-		var exSitting, exToken, exTime string
+		var exSitting, exToken, exTime, exStaff, exReason string
 		var exEpoch, exHigh int64
-		err := tx.QueryRowContext(ctx, `SELECT sitting_id, new_epoch, new_client_token, highest_committed_seq, transferred_at
-			FROM transfers WHERE transfer_id = ?`, tr.TransferID).Scan(&exSitting, &exEpoch, &exToken, &exHigh, &exTime)
+		err := tx.QueryRowContext(ctx, `SELECT sitting_id, new_epoch, new_client_token, highest_committed_seq, transferred_at, staff_id, reason
+			FROM transfers WHERE transfer_id = ?`, tr.TransferID).Scan(&exSitting, &exEpoch, &exToken, &exHigh, &exTime, &exStaff, &exReason)
 		if err == nil {
 			if exSitting == tr.SittingID && exEpoch == tr.Epoch && exToken == tr.ClientToken &&
-				exHigh == tr.HighestCommittedSeq && exTime == tr.TransferredAt {
+				exHigh == tr.HighestCommittedSeq && exTime == tr.TransferredAt &&
+				exStaff == tr.StaffID && exReason == tr.Reason {
 				return "", dedupKey, nil
 			}
 			return "content_conflict", dedupKey, nil
@@ -415,8 +589,8 @@ func (s *Server) applyItem(ctx context.Context, tx *sql.Tx, item contracts.SyncI
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO transfers
 			(transfer_id, sitting_id, staff_id, reason, new_epoch, new_client_token, highest_committed_seq, transferred_at)
-			VALUES (?, ?, 'stub', 'stub', ?, ?, ?, ?)`,
-			tr.TransferID, tr.SittingID, tr.Epoch, tr.ClientToken, tr.HighestCommittedSeq, tr.TransferredAt)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			tr.TransferID, tr.SittingID, tr.StaffID, tr.Reason, tr.Epoch, tr.ClientToken, tr.HighestCommittedSeq, tr.TransferredAt)
 		return "", dedupKey, err
 
 	default:
@@ -435,9 +609,15 @@ func (s *Server) centralQuarantineTx(ctx context.Context, tx *sql.Tx, item contr
 	if recordType == "receipt" {
 		recordType = "submission"
 	}
-	rawMap := item.Payload
-	if rawMap == nil {
-		rawMap = map[string]any{}
+	// Plaintext device credentials must never persist on central, even inside
+	// quarantine raw_payload / raw_key for rejected transfer items. Copy so the
+	// caller's item.Payload map is never mutated.
+	rawMap := make(map[string]any, len(item.Payload))
+	for k, v := range item.Payload {
+		if k == "device_credential" {
+			continue
+		}
+		rawMap[k] = v
 	}
 	rec := contracts.QuarantineRecord{
 		QuarantineID:  uuid.NewString(),
@@ -518,9 +698,39 @@ func computeAnswerHashes(ctx context.Context, tx *sql.Tx) (map[string]string, er
 }
 
 func (s *Server) inspect(w http.ResponseWriter, r *http.Request) {
-	if !s.checkAuth(r) {
-		writeError(w, http.StatusForbidden, "unauthorized")
-		return
+	actor := ""
+	var institutionID any
+	if s.checkAuth(r) {
+		actor = "central-bearer"
+	} else {
+		token := r.Header.Get("X-Staff-Token")
+		headerID := strings.TrimSpace(r.Header.Get("X-Staff-ID"))
+		ids := make([]string, 0, len(s.StaffCredentials))
+		for id := range s.StaffCredentials {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		var matchedID, matchedInst string
+		found := false
+		for _, id := range ids {
+			acct := s.StaffCredentials[id]
+			if secretEqualStr(token, acct.Secret) {
+				found = true
+				matchedID = id
+				matchedInst = acct.InstitutionID
+			}
+		}
+		if found && (headerID == "" || headerID == matchedID) {
+			actor = matchedID
+			if matchedInst != "" {
+				institutionID = matchedInst
+			}
+		} else if s.DevMode && s.AuthToken == "" {
+			actor = "dev-inspect"
+		} else {
+			writeError(w, http.StatusForbidden, "unauthorized")
+			return
+		}
 	}
 	id := r.PathValue("id")
 	var ops, events, quarantine, submissions int
@@ -528,6 +738,12 @@ func (s *Server) inspect(w http.ResponseWriter, r *http.Request) {
 	_ = s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM events WHERE sitting_id = ?`, id).Scan(&events)
 	_ = s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM quarantine WHERE sitting_id = ?`, id).Scan(&quarantine)
 	_ = s.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM submissions WHERE sitting_id = ?`, id).Scan(&submissions)
+	if _, err := s.DB.ExecContext(r.Context(), `INSERT INTO audit_log
+		(audit_id, actor, action, target, institution_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		uuid.NewString(), actor, "inspect_sitting", id, institutionID, s.Now()); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]int{
 		"answer_ops": ops, "events": events, "quarantine": quarantine, "submissions": submissions,
 	})
@@ -540,6 +756,7 @@ func readBody(r *http.Request) []byte {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -547,4 +764,3 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
-

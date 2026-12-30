@@ -2,6 +2,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -9,11 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"apex/backend/internal/contracts"
 	"apex/backend/internal/domain"
@@ -21,27 +25,42 @@ import (
 )
 
 type Config struct {
-	DBPath        string
-	ContractsDir  string
-	StaffToken    string
-	CentralURL    string
-	CentralToken  string
-	EdgeDeviceID  string
-	SEBConfigKey  string // expected Config Key; empty disables enforcement for development only
-	SEBCheckHTML  string // optional path to apps/candidate-web/seb-check.html
-	BatchSize     int
+	DBPath           string
+	ContractsDir     string
+	StaffToken       string // dev-only shared fallback; rejected in non-dev mode
+	StaffCredentials map[string]domain.StaffAccount
+	DevMode          bool
+	CentralURL       string
+	CentralToken     string
+	EdgeDeviceID     string
+	EdgeDeviceSecret string
+	SEBConfigKey     string // expected Config Key; empty only allowed when DevMode is true
+	SEBCheckHTML     string // optional path to apps/candidate-web/seb-check.html
+	TLSCertPath      string
+	TLSKeyPath       string
+	BatchSize        int
 }
 
 type Server struct {
-	Service      *domain.Service
-	Validator    *contracts.Validator
-	Sender       *Sender
-	StaffToken   string
-	SEBConfigKey string
-	SEBCheckHTML string
+	Service          *domain.Service
+	Validator        *contracts.Validator
+	Sender           *Sender
+	Config           Config
+	StaffToken       string
+	StaffCredentials map[string]domain.StaffAccount
+	DevMode          bool
+	SEBConfigKey     string
+	SEBCheckHTML     string
 }
 
 func New(cfg Config) (*Server, error) {
+	// Fail fast on insecure non-dev configuration before opening/creating any DB.
+	if err := ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.DevMode {
+		slog.Warn("DEV MODE ENABLED: insecure development mode active; not for candidate or pilot use", "dev_mode", true)
+	}
 	dir := cfg.ContractsDir
 	if dir == "" {
 		dir = contracts.DefaultDir()
@@ -59,10 +78,13 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	svc := domain.NewService(db, v, cfg.StaffToken)
+	svc.DevMode = cfg.DevMode
+	svc.StaffCredentials = cfg.StaffCredentials
 	sender := NewSender(db, v, svc, cfg)
 	return &Server{
-		Service: svc, Validator: v, Sender: sender,
-		StaffToken: cfg.StaffToken, SEBConfigKey: cfg.SEBConfigKey, SEBCheckHTML: cfg.SEBCheckHTML,
+		Service: svc, Validator: v, Sender: sender, Config: cfg,
+		StaffToken: cfg.StaffToken, StaffCredentials: cfg.StaffCredentials, DevMode: cfg.DevMode,
+		SEBConfigKey: cfg.SEBConfigKey, SEBCheckHTML: cfg.SEBCheckHTML,
 	}, nil
 }
 
@@ -81,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sittings/{id}/events", s.events)
 	mux.HandleFunc("POST /api/v1/sittings/{id}/transfer", s.transfer)
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/close", s.closeSession)
+	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/purge", s.purgeSession)
 	mux.HandleFunc("POST /api/v1/edge/sync/now", s.syncNow)
 	return mux
 }
@@ -111,16 +134,26 @@ func sameOrigin(a, b *url.URL) bool {
 	return a.Scheme == b.Scheme && strings.EqualFold(a.Host, b.Host)
 }
 
+// secretDigestEqual compares fixed-size SHA-256 digests in constant time.
+func secretDigestEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
 func (s *Server) verifySEB(r *http.Request) bool {
 	if s.SEBConfigKey == "" {
-		return true // development only; pilot policy sets a pinned Config Key
+		return s.DevMode // fail closed unless explicit DevMode
 	}
 	reqURL := requestURL(r)
 
 	// 1. Standard SEB header: SHA-256(this absolute request URL + Config Key),
 	//    sent by SEB on every HTTP request when sendBrowserExamKey = true.
 	gotHeader := strings.ToLower(strings.TrimSpace(r.Header.Get("X-SafeExamBrowser-ConfigKeyHash")))
-	if gotHeader != "" && subtle.ConstantTimeCompare([]byte(gotHeader), []byte(ConfigKeyHash(reqURL, s.SEBConfigKey))) == 1 {
+	if gotHeader != "" && secretDigestEqual(gotHeader, ConfigKeyHash(reqURL, s.SEBConfigKey)) {
 		return true
 	}
 
@@ -145,7 +178,7 @@ func (s *Server) verifySEB(r *http.Request) bool {
 	}
 	u.Fragment = ""
 	u.RawFragment = ""
-	return subtle.ConstantTimeCompare([]byte(jsKey), []byte(ConfigKeyHash(u.String(), s.SEBConfigKey))) == 1
+	return secretDigestEqual(jsKey, ConfigKeyHash(u.String(), s.SEBConfigKey))
 }
 
 func (s *Server) checkSEB(w http.ResponseWriter, r *http.Request) bool {
@@ -156,20 +189,84 @@ func (s *Server) checkSEB(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (s *Server) checkStaff(w http.ResponseWriter, r *http.Request) bool {
-	got := r.Header.Get("X-Staff-Token")
-	if s.StaffToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.StaffToken)) != 1 {
-		writeDomainError(w, domain.NewForbidden("staff authorization required"))
-		return false
+func staffRoleAllowed(role string, roles []string) bool {
+	for _, r := range roles {
+		if role == r {
+			return true
+		}
 	}
-	return true
+	return false
+}
+
+// authenticateStaff verifies X-Staff-Token against named StaffCredentials using
+// constant-time SHA-256 digest comparison across all accounts (no early exit),
+// enforces role membership and X-Staff-ID binding, and only in DevMode honors a
+// shared StaffToken fallback. Staff endpoints are separate from SEB candidate auth.
+func (s *Server) authenticateStaff(w http.ResponseWriter, r *http.Request, roles ...string) (domain.StaffAuth, bool) {
+	token := r.Header.Get("X-Staff-Token")
+	headerID := strings.TrimSpace(r.Header.Get("X-Staff-ID"))
+
+	ids := make([]string, 0, len(s.StaffCredentials))
+	for id := range s.StaffCredentials {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var matchedID, matchedRole string
+	foundNamed := false
+	for _, id := range ids {
+		acct := s.StaffCredentials[id]
+		if secretDigestEqual(token, acct.Secret) {
+			foundNamed = true
+			matchedID = id
+			matchedRole = acct.Role
+		}
+	}
+	devTokenOK := false
+	if s.DevMode && s.StaffToken != "" {
+		devTokenOK = secretDigestEqual(token, s.StaffToken)
+	}
+	if !foundNamed && !devTokenOK {
+		writeDomainError(w, domain.NewForbidden("staff authorization required"))
+		return domain.StaffAuth{}, false
+	}
+	if foundNamed {
+		if headerID != "" && headerID != matchedID {
+			writeDomainError(w, domain.NewForbidden("X-Staff-ID does not match staff credential"))
+			return domain.StaffAuth{}, false
+		}
+		if !staffRoleAllowed(matchedRole, roles) {
+			writeDomainError(w, domain.NewForbidden("staff role not permitted for this action"))
+			return domain.StaffAuth{}, false
+		}
+		return domain.StaffAuth{ID: matchedID, Secret: token}, true
+	}
+	actorID := headerID
+	if actorID == "" {
+		actorID = "dev-staff"
+	}
+	return domain.StaffAuth{ID: actorID, Secret: token}, true
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	var pending int
-	_ = s.Service.DB.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL`).Scan(&pending)
+	var oldest string
+	_ = s.Service.DB.QueryRowContext(r.Context(),
+		`SELECT COUNT(*), COALESCE(MIN(created_at), '') FROM outbox WHERE delivered_at IS NULL`).Scan(&pending, &oldest)
+	nowStr := s.Service.Now()
+	var ageSeconds int64
+	if pending > 0 && oldest != "" {
+		tOld, errOld := time.Parse(time.RFC3339Nano, oldest)
+		tNow, errNow := time.Parse(time.RFC3339Nano, nowStr)
+		if errOld == nil && errNow == nil {
+			ageSeconds = int64(tNow.Sub(tOld).Seconds())
+			if ageSeconds < 0 {
+				ageSeconds = 0
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok", "pending_outbox": pending, "server_time": contracts.UTCNow(),
+		"status": "ok", "pending_outbox": pending,
+		"oldest_unsynced_age_seconds": ageSeconds, "server_time": nowStr,
 	})
 }
 
@@ -217,7 +314,7 @@ func (s *Server) sebCheckJSON(w http.ResponseWriter, r *http.Request) {
 		"config_key_required": s.SEBConfigKey != "",
 		"config_key_verified": true,
 		"secure_context_hint": "camera requires HTTPS and a trusted certificate",
-		"server_time":         contracts.UTCNow(),
+		"server_time":         s.Service.Now(),
 	}
 	if s.SEBConfigKey != "" {
 		resp["expected_config_key_hash"] = ConfigKeyHash(requestURL(r), s.SEBConfigKey)
@@ -233,7 +330,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) {
 		SittingCode string `json:"sitting_code"`
 	}
 	if err := decodeStrict(readBody(r), &body); err != nil {
-		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		writeDomainError(w, domain.NewInvalidInput("invalid authenticate request"))
 		return
 	}
 	resp, err := s.Service.Authenticate(r.Context(), body.SittingCode)
@@ -248,7 +345,7 @@ func (s *Server) syncState(w http.ResponseWriter, r *http.Request) {
 	if !s.checkSEB(w, r) {
 		return
 	}
-	state, err := s.Service.SyncState(r.Context(), r.PathValue("id"))
+	state, err := s.Service.SyncState(r.Context(), r.PathValue("id"), r.Header.Get("X-Device-Credential"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -262,14 +359,14 @@ func (s *Server) answers(w http.ResponseWriter, r *http.Request) {
 	}
 	var batch contracts.AnswerBatch
 	if err := s.Validator.DecodeJSON("answer-batch", readBody(r), &batch); err != nil {
-		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		writeDomainError(w, domain.NewInvalidInput("invalid answer batch"))
 		return
 	}
 	if batch.SittingID != r.PathValue("id") {
 		writeDomainError(w, domain.NewInvalidInput("path id does not match batch sitting_id"))
 		return
 	}
-	ack, err := s.Service.IngestAnswers(r.Context(), batch)
+	ack, err := s.Service.IngestAnswers(r.Context(), batch, r.Header.Get("X-Device-Credential"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -283,14 +380,14 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	var req contracts.SubmitRequest
 	if err := s.Validator.DecodeJSON("submit-request", readBody(r), &req); err != nil {
-		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		writeDomainError(w, domain.NewInvalidInput("invalid submit request"))
 		return
 	}
 	if req.SittingID != r.PathValue("id") {
 		writeDomainError(w, domain.NewInvalidInput("path id does not match submit sitting_id"))
 		return
 	}
-	receipt, err := s.Service.Submit(r.Context(), req)
+	receipt, err := s.Service.Submit(r.Context(), req, r.Header.Get("X-Device-Credential"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -306,7 +403,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	// Validate against the event-batch schema first (unknown schema versions are
 	// valid envelope items so they can be quarantined, never dropped with 400).
 	if err := s.Validator.ValidateJSON("event-batch", raw); err != nil {
-		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		writeDomainError(w, domain.NewInvalidInput("invalid event batch"))
 		return
 	}
 	var wire struct {
@@ -316,7 +413,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		Events      []json.RawMessage `json:"events"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		writeDomainError(w, domain.NewInvalidInput("invalid event batch"))
 		return
 	}
 	if wire.SittingID != r.PathValue("id") {
@@ -325,7 +422,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 	ack, err := s.Service.IngestEvents(r.Context(), domain.EventBatchRequest{
 		BatchID: wire.BatchID, SittingID: wire.SittingID, ClientToken: wire.ClientToken, Events: wire.Events,
-	})
+	}, r.Header.Get("X-Device-Credential"))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -334,19 +431,25 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) transfer(w http.ResponseWriter, r *http.Request) {
-	if !s.checkStaff(w, r) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
 		return
 	}
 	var req contracts.TransferRequest
 	if err := s.Validator.DecodeJSON("transfer-request", readBody(r), &req); err != nil {
-		writeDomainError(w, domain.NewInvalidInput(err.Error()))
+		// Missing/blank reason is also reported as 400 by the domain check below.
+		if strings.TrimSpace(req.Reason) == "" {
+			writeDomainError(w, domain.NewInvalidInput("reason is required"))
+			return
+		}
+		writeDomainError(w, domain.NewInvalidInput("invalid transfer request"))
 		return
 	}
 	if req.SittingID != r.PathValue("id") {
 		writeDomainError(w, domain.NewInvalidInput("path id does not match transfer sitting_id"))
 		return
 	}
-	resp, err := s.Service.Transfer(r.Context(), req, r.Header.Get("X-Staff-Token"))
+	resp, err := s.Service.Transfer(r.Context(), req, auth)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -355,10 +458,15 @@ func (s *Server) transfer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) closeSession(w http.ResponseWriter, r *http.Request) {
-	if !s.checkStaff(w, r) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleOperator)
+	if !ok {
 		return
 	}
-	report, err := s.Service.OperatorClose(r.Context(), r.PathValue("id"), r.Header.Get("X-Staff-Token"))
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	report, err := s.Service.OperatorClose(r.Context(), r.PathValue("id"), auth, reason)
 	if err != nil {
 		var de *domain.Error
 		if errors.As(err, &de) && de.Code == domain.CodeConflict {
@@ -371,13 +479,46 @@ func (s *Server) closeSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
+func (s *Server) purgeSession(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	if err := s.Service.PurgeClosedSession(r.Context(), r.PathValue("id"), auth, reason); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "purged", "exam_session_id": r.PathValue("id")})
+}
+
+func readReasonBody(w http.ResponseWriter, r *http.Request) (string, bool) {
+	raw := bytes.TrimSpace(readBody(r))
+	if len(raw) == 0 {
+		return "", true // domain returns 400 reason required
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		writeDomainError(w, domain.NewInvalidInput("invalid request body"))
+		return "", false
+	}
+	return body.Reason, true
+}
+
 func (s *Server) syncNow(w http.ResponseWriter, r *http.Request) {
-	if !s.checkStaff(w, r) {
+	_, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
 		return
 	}
 	sent, err := s.Sender.SendOnce(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		slog.Warn("manual outbox sync failed", "error", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "central sync failed"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"items_sent": sent})
@@ -396,6 +537,7 @@ func decodeStrict(raw []byte, dst any) error {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

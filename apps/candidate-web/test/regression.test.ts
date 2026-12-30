@@ -39,7 +39,7 @@ describe('journal submission and resume durability regressions', () => {
     const disk = new MemoryStorage();
     const j = new DurableJournal(disk, SITTING, utcNow);
     j.adoptAuthentication({
-      sitting_id: SITTING, exam_session_id: SESSION, client_token: TOKEN,
+      sitting_id: SITTING, exam_session_id: SESSION, device_credential: TOKEN,
       epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
     });
     expect(j.buildSubmitRequest()).not.toBeNull();
@@ -72,7 +72,7 @@ describe('journal submission and resume durability regressions', () => {
     const disk = new MemoryStorage();
     const j = new DurableJournal(disk, SITTING, utcNow);
     j.adoptAuthentication({
-      sitting_id: SITTING, exam_session_id: SESSION, client_token: TOKEN,
+      sitting_id: SITTING, exam_session_id: SESSION, device_credential: TOKEN,
       epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
     });
     j.recordAnswer(Q1, 'before deadline');
@@ -99,7 +99,7 @@ describe('journal submission and resume durability regressions', () => {
     const disk = new MemoryStorage();
     const j = new DurableJournal(disk, SITTING, utcNow);
     j.adoptAuthentication({
-      sitting_id: SITTING, exam_session_id: SESSION, client_token: TOKEN,
+      sitting_id: SITTING, exam_session_id: SESSION, device_credential: TOKEN,
       epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
     });
     j.recordAnswer(Q1, 'saved');
@@ -151,6 +151,7 @@ describe('EdgeClient against Config-Key-enforced edge', () => {
     const v = loadValidator();
     let sawLegacyHeader = false;
     let lastURLForHash = '';
+    const seenDeviceCredentials: Record<string, string | undefined> = {};
 
     server = createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -158,6 +159,7 @@ describe('EdgeClient against Config-Key-enforced edge', () => {
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
         if (req.headers['x-seb-config-key']) sawLegacyHeader = true;
+        seenDeviceCredentials[req.url ?? ''] = req.headers['x-device-credential'] as string | undefined;
         const reqURL = `http://${req.headers.host}${req.url}`;
         lastURLForHash = reqURL;
         const expected = createHash('sha256').update(reqURL + configKey, 'utf8').digest('hex');
@@ -190,7 +192,7 @@ describe('EdgeClient against Config-Key-enforced edge', () => {
         }
         if (req.url?.endsWith('/authenticate')) {
           res.end(JSON.stringify({
-            sitting_id: SITTING, exam_session_id: SESSION, client_token: TOKEN,
+            sitting_id: SITTING, exam_session_id: SESSION, device_credential: TOKEN,
             epoch: 1, highest_committed_seq: 0, state: 'ACTIVE',
           }));
           return;
@@ -203,10 +205,11 @@ describe('EdgeClient against Config-Key-enforced edge', () => {
 
     const client = new EdgeClient({ baseURL, configKey, validator: v });
     const auth = await client.authenticate('CODE-123');
-    expect(auth.client_token).toBe(TOKEN);
+    expect(auth.device_credential).toBe(TOKEN);
 
-    const st = await client.syncState(SITTING);
+    const st = await client.syncState(SITTING, auth.device_credential);
     expect(st.ack_seq).toBe(0);
+    expect(seenDeviceCredentials[`/api/v1/sittings/${SITTING}`]).toBe(TOKEN);
 
     const batch = {
       batch_id: '55555555-5555-4555-8555-555555555555', sitting_id: SITTING, epoch: 1, client_token: TOKEN,
@@ -215,12 +218,14 @@ describe('EdgeClient against Config-Key-enforced edge', () => {
     const a = await client.sendAnswers(SITTING, batch);
     expect(a.ack_seq).toBe(0);
     expect(a.status).toBe('PARTIAL_CONFLICT');
+    expect(seenDeviceCredentials[`/api/v1/sittings/${SITTING}/answers`]).toBe(TOKEN);
 
     const r = await client.submit(SITTING, {
       submission_id: '77777777-7777-4777-8777-777777777777', sitting_id: SITTING,
       epoch: 1, client_token: TOKEN, final_seq: 0, client_time: utcNow(),
     });
     expect(r.final_seq).toBe(0);
+    expect(seenDeviceCredentials[`/api/v1/sittings/${SITTING}/submit`]).toBe(TOKEN);
     expect(sawLegacyHeader).toBe(false);
     expect(lastURLForHash.startsWith(baseURL + '/api/v1/')).toBe(true);
   });

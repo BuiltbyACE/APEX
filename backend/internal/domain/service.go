@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -19,10 +20,12 @@ import (
 // central when remote sittings are built later). Every write commits domain rows
 // and outbox rows in one SQLite transaction before returning an acknowledgement.
 type Service struct {
-	DB         *store.DB
-	V          *contracts.Validator
-	StaffToken string // stub for this milestone; replaced by identity module later
-	Now        func() string
+	DB               *store.DB
+	V                *contracts.Validator
+	StaffToken       string // dev-mode only shared fallback; never honored when DevMode is false
+	StaffCredentials map[string]StaffAccount
+	DevMode          bool
+	Now              func() string
 }
 
 func NewService(db *store.DB, v *contracts.Validator, staffToken string) *Service {
@@ -62,6 +65,9 @@ func (s *Service) ProvisionSitting(ctx context.Context, sittingID, sittingCode, 
 		VALUES (?, ?, ?, ?, 'ACTIVE', ?, 1, 0, 0, ?, ?, ?)`,
 		sittingID, nullString(sittingCode), sessionID, institutionID, clientToken, nullString(deadline), now, now)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return Sitting{}, newError(CodeConflict, "sitting already exists")
+		}
 		return Sitting{}, fmt.Errorf("provision sitting: %w", err)
 	}
 	return Sitting{
@@ -74,35 +80,74 @@ func (s *Service) ProvisionSitting(ctx context.Context, sittingID, sittingCode, 
 type AuthenticateResponse struct {
 	SittingID           string `json:"sitting_id"`
 	ExamSessionID       string `json:"exam_session_id"`
-	ClientToken         string `json:"client_token"`
+	DeviceCredential    string `json:"device_credential"`
 	Epoch               int64  `json:"epoch"`
 	HighestCommittedSeq int64  `json:"highest_committed_seq"`
 	State               string `json:"state"`
 }
 
-// Authenticate resolves a one-time sitting code to the sitting's durable client
-// token and current epoch. Identity and code issuance are stubbed for this
-// milestone; the durability core depends only on this contract.
+// Authenticate resolves a one-time sitting code against edge-local records only
+// (no central call) and atomically mints a fresh device credential bound to
+// (sitting_id, active_epoch). Only the SHA-256 hash of the credential is stored.
+// A second presentation of the code while an active non-revoked credential
+// exists returns TRANSFER_REQUIRED with no credential. Expired, terminal or
+// unknown codes never mint a credential.
 func (s *Service) Authenticate(ctx context.Context, code string) (AuthenticateResponse, error) {
 	if code == "" {
 		return AuthenticateResponse{}, newError(CodeInvalidInput, "sitting_code is required")
 	}
-	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return AuthenticateResponse{}, err
 	}
 	defer tx.Rollback()
-	var resp AuthenticateResponse
-	err = tx.QueryRowContext(ctx, `SELECT sitting_id, exam_session_id, client_token, active_epoch,
-		highest_committed_seq, state FROM sittings WHERE sitting_code = ?`, code).Scan(
-		&resp.SittingID, &resp.ExamSessionID, &resp.ClientToken, &resp.Epoch,
-		&resp.HighestCommittedSeq, &resp.State)
+	var (
+		resp       AuthenticateResponse
+		deadlineNS sql.NullString
+	)
+	err = tx.QueryRowContext(ctx, `SELECT sitting_id, exam_session_id, active_epoch,
+		highest_committed_seq, state, deadline_at FROM sittings WHERE sitting_code = ?`, code).Scan(
+		&resp.SittingID, &resp.ExamSessionID, &resp.Epoch,
+		&resp.HighestCommittedSeq, &resp.State, &deadlineNS)
 	if err == sql.ErrNoRows {
 		return AuthenticateResponse{}, newError(CodeNotFound, "unknown sitting_code")
 	}
 	if err != nil {
 		return AuthenticateResponse{}, err
 	}
+	if isTerminalSittingState(resp.State) {
+		return AuthenticateResponse{}, newError(CodeConflict, "sitting is no longer active")
+	}
+	if deadlineNS.Valid && deadlineNS.String != "" {
+		nowT, errNow := time.Parse(time.RFC3339Nano, s.Now())
+		deadlineT, errDeadline := time.Parse(time.RFC3339Nano, deadlineNS.String)
+		if errDeadline != nil {
+			return AuthenticateResponse{}, newError(CodeForbidden, "sitting deadline is invalid")
+		}
+		if errNow != nil || !nowT.Before(deadlineT) {
+			return AuthenticateResponse{}, newError(CodeForbidden, "sitting code is expired")
+		}
+	}
+	var one int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM device_credentials
+		WHERE sitting_id = ? AND epoch = ? AND revoked_at IS NULL LIMIT 1`,
+		resp.SittingID, resp.Epoch).Scan(&one)
+	if err == nil {
+		return AuthenticateResponse{}, newError(CodeTransferNeeded, "transfer required: an active device credential already exists")
+	}
+	if err != sql.ErrNoRows {
+		return AuthenticateResponse{}, err
+	}
+	deviceCred := uuid.NewString()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO device_credentials
+		(credential_hash, sitting_id, epoch, issued_at, revoked_at) VALUES (?, ?, ?, ?, NULL)`,
+		sha256Hex(deviceCred), resp.SittingID, resp.Epoch, s.Now()); err != nil {
+		return AuthenticateResponse{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AuthenticateResponse{}, err
+	}
+	resp.DeviceCredential = deviceCred
 	return resp, nil
 }
 
@@ -203,7 +248,7 @@ func (s *Service) getReceipt(ctx context.Context, tx *sql.Tx, sittingID string) 
 
 // SyncState is the resume endpoint: it reports the server's highest committed
 // seq, active epoch, current answers, and receipt (if any).
-func (s *Service) SyncState(ctx context.Context, sittingID string) (contracts.SittingSyncState, error) {
+func (s *Service) SyncState(ctx context.Context, sittingID, credential string) (contracts.SittingSyncState, error) {
 	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return contracts.SittingSyncState{}, err
@@ -212,6 +257,16 @@ func (s *Service) SyncState(ctx context.Context, sittingID string) (contracts.Si
 	st, err := s.getSitting(ctx, tx, sittingID)
 	if err != nil {
 		return contracts.SittingSyncState{}, err
+	}
+	switch cs := s.checkCredentialTx(ctx, tx, st.SittingID, st.ActiveEpoch, credential); cs {
+	case credOK:
+	default:
+		// Stale/revoked credential must re-authenticate via staff transfer; unknown
+		// or cross-sitting credentials are indistinguishable from forbidden access.
+		if cs == credStale {
+			return contracts.SittingSyncState{}, newError(CodeTransferNeeded, "device credential is stale; transfer required")
+		}
+		return contracts.SittingSyncState{}, newError(CodeForbidden, "valid device credential required")
 	}
 	seqs, err := s.committedSeqs(ctx, tx, sittingID)
 	if err != nil {
@@ -344,9 +399,9 @@ func answerDedupKey(op contracts.AnswerOperation) string {
 // IngestAnswers commits a batch of full-value answer operations atomically with
 // their outbox entries. Identical replays are ignored; conflicting keys, stale
 // epochs and stale client tokens are quarantined and never overwrite answers.
-func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch) (contracts.AnswerAck, error) {
+func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch, credential string) (contracts.AnswerAck, error) {
 	if err := s.V.Validate("answer-batch", batch); err != nil {
-		return contracts.AnswerAck{}, newError(CodeInvalidInput, err.Error())
+		return contracts.AnswerAck{}, newError(CodeInvalidInput, "invalid answer batch")
 	}
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -364,13 +419,19 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 	} else if closed {
 		return contracts.AnswerAck{}, newError(CodeAlreadyClosed, "exam session is closed")
 	}
+	// Unknown/never-issued/wrong-sitting credentials fail closed with 403 and zero
+	// mutation or quarantine; known-but-stale credentials are quarantined as stale.
+	cs := s.checkCredentialTx(ctx, tx, st.SittingID, st.ActiveEpoch, credential)
+	if cs == credInvalid {
+		return contracts.AnswerAck{}, newError(CodeForbidden, "valid device credential required")
+	}
 	ack := contracts.AnswerAck{
 		SittingID:  batch.SittingID,
 		Epoch:      st.ActiveEpoch,
 		Conflicts:  []contracts.AckConflict{},
 		ServerTime: now,
 	}
-	tokenMatch := strings.EqualFold(batch.ClientToken, st.ClientToken)
+	tokenMatch := cs == credOK
 	terminalState := st.State == "SUBMITTED" || st.State == "TIME_EXPIRED" || st.State == "TERMINATED" || st.State == "CANCELLED"
 
 	for _, op := range batch.Operations {
@@ -497,9 +558,9 @@ func (s *Service) refreshSeqs(ctx context.Context, tx *sql.Tx, sittingID, now st
 // canonical answer hash, commits the receipt and outbox entry, and returns it.
 // Repeated submits with the same or a different submission_id return the
 // existing receipt.
-func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest) (contracts.Receipt, error) {
+func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest, credential string) (contracts.Receipt, error) {
 	if err := s.V.Validate("submit-request", req); err != nil {
-		return contracts.Receipt{}, newError(CodeInvalidInput, err.Error())
+		return contracts.Receipt{}, newError(CodeInvalidInput, "invalid submit request")
 	}
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -511,6 +572,13 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest) (cont
 	st, err := s.getSitting(ctx, tx, req.SittingID)
 	if err != nil {
 		return contracts.Receipt{}, err
+	}
+	switch cs := s.checkCredentialTx(ctx, tx, st.SittingID, st.ActiveEpoch, credential); cs {
+	case credOK:
+	case credStale:
+		return contracts.Receipt{}, newError(CodeTransferNeeded, "device credential is stale; transfer required")
+	default:
+		return contracts.Receipt{}, newError(CodeForbidden, "valid device credential required")
 	}
 	existing, err := s.getReceipt(ctx, tx, req.SittingID)
 	if err != nil {
@@ -537,8 +605,8 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest) (cont
 	if err != sql.ErrNoRows {
 		return contracts.Receipt{}, err
 	}
-	if req.Epoch != st.ActiveEpoch || !strings.EqualFold(req.ClientToken, st.ClientToken) {
-		return contracts.Receipt{}, newError(CodeTransferNeeded, "submit requires the active epoch and client token")
+	if req.Epoch != st.ActiveEpoch {
+		return contracts.Receipt{}, newError(CodeTransferNeeded, "submit requires the active epoch")
 	}
 	seqs, err := s.committedSeqs(ctx, tx, req.SittingID)
 	if err != nil {
@@ -562,6 +630,10 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest) (cont
 
 // Finalize is used when the server's deadline is reached. It commits whatever
 // has been saved so far; late offline arrivals are quarantined on ingest.
+// Finalize is intentionally domain-only (no HTTP route). It does NOT verify
+// StaffAuth, check reason non-blank, or write staff_audit yet; before any HTTP
+// route or automated scheduler exposes it, add StaffAuth verification and a
+// staff_audit entry in the same transaction (S-06 / operator tooling gate).
 func (s *Service) Finalize(ctx context.Context, sittingID, reason string) (contracts.Receipt, error) {
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -662,7 +734,7 @@ type EventBatchRequest struct {
 // unknown schema versions. received_at is server-owned. The outer batch is
 // validated against event-batch (which enforces the full v1 eventEnvelope only
 // for schema_version == 1); each quarantined event is stored from its raw JSON.
-func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest) (contracts.EventAck, error) {
+func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest, credential string) (contracts.EventAck, error) {
 	rawEnvelope, err := json.Marshal(struct {
 		BatchID     string            `json:"batch_id"`
 		SittingID   string            `json:"sitting_id"`
@@ -670,10 +742,10 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest) (co
 		Events      []json.RawMessage `json:"events"`
 	}{batch.BatchID, batch.SittingID, batch.ClientToken, batch.Events})
 	if err != nil {
-		return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
+		return contracts.EventAck{}, newError(CodeInvalidInput, "invalid event batch")
 	}
 	if err := s.V.ValidateJSON("event-batch", rawEnvelope); err != nil {
-		return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
+		return contracts.EventAck{}, newError(CodeInvalidInput, "invalid event batch")
 	}
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -690,13 +762,17 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest) (co
 	} else if closed {
 		return contracts.EventAck{}, newError(CodeAlreadyClosed, "exam session is closed")
 	}
+	cs := s.checkCredentialTx(ctx, tx, st.SittingID, st.ActiveEpoch, credential)
+	if cs == credInvalid {
+		return contracts.EventAck{}, newError(CodeForbidden, "valid device credential required")
+	}
 	ack := contracts.EventAck{
 		SittingID:        batch.SittingID,
 		AcceptedEventIDs: []string{},
 		Conflicts:        []contracts.EventConflict{},
 		ServerTime:       now,
 	}
-	tokenMatch := strings.EqualFold(batch.ClientToken, st.ClientToken)
+	tokenMatch := cs == credOK
 	for _, rawEv := range batch.Events {
 		var m map[string]any
 		dec := json.NewDecoder(bytes.NewReader(rawEv))
@@ -710,6 +786,21 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest) (co
 		if evSittingID != batch.SittingID {
 			return contracts.EventAck{}, newError(CodeInvalidInput, "event sitting_id must match batch")
 		}
+		// Tenant/session binding rule (S-03): an event whose exam_session_id or
+		// institution_id is present and non-empty must match the sitting; for
+		// schema_version == 1 both fields are also mandatory. Any mismatch (or
+		// missing v1 field) rejects the ENTIRE batch with 400 INVALID_INPUT and
+		// rolls back all inserts so 0 new events and 0 new quarantine rows commit.
+		// Non-v1 events omitting these fields are still quarantined verbatim with
+		// unknown_schema_version below (never silently coerced or accepted).
+		evSession, _ := m["exam_session_id"].(string)
+		evInst, _ := m["institution_id"].(string)
+		if (evSession != "" && evSession != st.ExamSessionID) || (schemaVersion == 1 && evSession == "") {
+			return contracts.EventAck{}, newError(CodeInvalidInput, "event exam_session_id does not match sitting")
+		}
+		if (evInst != "" && evInst != st.InstitutionID) || (schemaVersion == 1 && evInst == "") {
+			return contracts.EventAck{}, newError(CodeInvalidInput, "event institution_id does not match sitting")
+		}
 		var conflictReason string
 		switch {
 		case schemaVersion != 1:
@@ -720,7 +811,7 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest) (co
 		if conflictReason == "" {
 			var ev contracts.EventEnvelope
 			if err := json.Unmarshal(rawEv, &ev); err != nil {
-				return contracts.EventAck{}, newError(CodeInvalidInput, err.Error())
+				return contracts.EventAck{}, newError(CodeInvalidInput, "invalid event envelope")
 			}
 			ev.ReceivedAt = now
 			canon := string(ev.CanonicalEventBytes())
@@ -789,14 +880,25 @@ func schemaVersionOf(v any) int64 {
 	}
 }
 
-// Transfer requires invigilator approval (stubbed with StaffToken for this
-// milestone). It raises the epoch and rotates the client token; seq never resets.
-func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, staffToken string) (contracts.TransferResponse, error) {
+// Transfer requires an authenticated invigilator (named StaffAccount, or the
+// explicit DevMode StaffToken fallback). In one transaction it records transfer
+// and staff_audit rows, revokes old device credentials, bumps active_epoch,
+// stores the non-secret client_token reference, mints a new device credential
+// bound to the new epoch and enqueues a credential-free outbox transfer item.
+// The plaintext device_credential is returned once to the caller only; idempotent
+// replays return the stored transfer fields without re-issuing a credential.
+func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, auth StaffAuth) (contracts.TransferResponse, error) {
 	if err := s.V.Validate("transfer-request", req); err != nil {
-		return contracts.TransferResponse{}, newError(CodeInvalidInput, err.Error())
+		return contracts.TransferResponse{}, newError(CodeInvalidInput, "invalid transfer request")
 	}
-	if staffToken == "" || staffToken != s.StaffToken {
-		return contracts.TransferResponse{}, newError(CodeForbidden, "invigilator approval required")
+	if strings.TrimSpace(req.Reason) == "" {
+		return contracts.TransferResponse{}, newError(CodeInvalidInput, "reason is required")
+	}
+	if err := s.verifyStaff(auth, "", RoleInvigilator); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if req.StaffID != auth.ID {
+		return contracts.TransferResponse{}, newError(CodeForbidden, "staff_id does not match authenticated actor")
 	}
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -805,27 +907,36 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, s
 	}
 	defer tx.Rollback()
 
+	st, err := s.getSitting(ctx, tx, req.SittingID)
+	if err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if err := s.verifyStaff(auth, st.InstitutionID, RoleInvigilator); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+
 	var resp contracts.TransferResponse
-	err = tx.QueryRowContext(ctx, `SELECT transfer_id, sitting_id, new_epoch, new_client_token, highest_committed_seq, transferred_at
+	err = tx.QueryRowContext(ctx, `SELECT transfer_id, sitting_id, new_epoch, new_client_token, highest_committed_seq, transferred_at, staff_id, reason
 		FROM transfers WHERE transfer_id = ?`, req.TransferID).Scan(
-		&resp.TransferID, &resp.SittingID, &resp.Epoch, &resp.ClientToken, &resp.HighestCommittedSeq, &resp.TransferredAt)
+		&resp.TransferID, &resp.SittingID, &resp.Epoch, &resp.ClientToken, &resp.HighestCommittedSeq, &resp.TransferredAt, &resp.StaffID, &resp.Reason)
 	if err == nil {
-		if resp.SittingID != req.SittingID {
-			return contracts.TransferResponse{}, newError(CodeConflict, "transfer_id belongs to another sitting")
+		if resp.SittingID != req.SittingID || resp.StaffID != req.StaffID || resp.Reason != req.Reason {
+			return contracts.TransferResponse{}, newError(CodeConflict, "transfer_id belongs to a different transfer")
 		}
 		return resp, nil
 	}
 	if err != sql.ErrNoRows {
 		return contracts.TransferResponse{}, err
 	}
-	st, err := s.getSitting(ctx, tx, req.SittingID)
-	if err != nil {
-		return contracts.TransferResponse{}, err
-	}
 	if closed, err := s.isSessionClosedTx(ctx, tx, st.ExamSessionID); err != nil {
 		return contracts.TransferResponse{}, err
 	} else if closed {
 		return contracts.TransferResponse{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
+	newCred := uuid.NewString()
+	role := RoleInvigilator
+	if acct, ok := s.StaffCredentials[auth.ID]; ok && acct.Role != "" {
+		role = acct.Role
 	}
 	resp = contracts.TransferResponse{
 		TransferID:          req.TransferID,
@@ -834,11 +945,13 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, s
 		ClientToken:         uuid.NewString(),
 		HighestCommittedSeq: st.HighestCommittedSeq,
 		TransferredAt:       now,
+		StaffID:             req.StaffID,
+		Reason:              req.Reason,
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO transfers
 		(transfer_id, sitting_id, staff_id, reason, new_epoch, new_client_token, highest_committed_seq, transferred_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		resp.TransferID, resp.SittingID, req.StaffID, req.Reason, resp.Epoch, resp.ClientToken,
+		resp.TransferID, resp.SittingID, resp.StaffID, resp.Reason, resp.Epoch, resp.ClientToken,
 		resp.HighestCommittedSeq, resp.TransferredAt); err != nil {
 		return contracts.TransferResponse{}, err
 	}
@@ -846,7 +959,22 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, s
 		WHERE sitting_id = ?`, resp.Epoch, resp.ClientToken, now, resp.SittingID); err != nil {
 		return contracts.TransferResponse{}, err
 	}
-	payload, err := canonicalJSON(resp)
+	if _, err := tx.ExecContext(ctx, `UPDATE device_credentials SET revoked_at = ?
+		WHERE sitting_id = ? AND revoked_at IS NULL`, now, resp.SittingID); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO device_credentials
+		(credential_hash, sitting_id, epoch, issued_at, revoked_at) VALUES (?, ?, ?, ?, NULL)`,
+		sha256Hex(newCred), resp.SittingID, resp.Epoch, now); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "transfer", req.SittingID, req.Reason, now); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	// Outbox/central copy never carries the plaintext device credential.
+	outResp := resp
+	outResp.DeviceCredential = nil
+	payload, err := canonicalJSON(outResp)
 	if err != nil {
 		return contracts.TransferResponse{}, err
 	}
@@ -856,6 +984,7 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, s
 	if err := tx.Commit(); err != nil {
 		return contracts.TransferResponse{}, err
 	}
+	resp.DeviceCredential = &newCred
 	return resp, nil
 }
 
@@ -954,9 +1083,12 @@ type CloseReport struct {
 // every sitting in the session has a submission, all outbox items are delivered,
 // central has confirmed matching submission hashes, and an operator closes the
 // session. Closing seals the session against further writes and is idempotent.
-func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken string) (CloseReport, error) {
-	if staffToken == "" || staffToken != s.StaffToken {
-		return CloseReport{}, newError(CodeForbidden, "operator approval required")
+func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth StaffAuth, reason string) (CloseReport, error) {
+	if strings.TrimSpace(reason) == "" {
+		return CloseReport{}, newError(CodeInvalidInput, "reason is required")
+	}
+	if err := s.verifyStaff(auth, "", RoleOperator); err != nil {
+		return CloseReport{}, err
 	}
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -964,6 +1096,10 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken strin
 		return CloseReport{}, err
 	}
 	defer tx.Rollback()
+	role, err := s.checkStaffSessionScopeTx(ctx, tx, auth, sessionID)
+	if err != nil {
+		return CloseReport{}, err
+	}
 
 	var priorConfirmed, priorClosedAt string
 	err = tx.QueryRowContext(ctx, `SELECT confirmed_hashes, closed_at FROM session_closures WHERE exam_session_id = ?`, sessionID).
@@ -978,6 +1114,12 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken strin
 			ConfirmedHashes:     map[string]string{},
 		}
 		if err := json.Unmarshal([]byte(priorConfirmed), &report.ConfirmedHashes); err != nil {
+			return CloseReport{}, err
+		}
+		if err := s.auditStaffTx(ctx, tx, auth.ID, role, "operator_close", sessionID, reason, now); err != nil {
+			return CloseReport{}, err
+		}
+		if err := tx.Commit(); err != nil {
 			return CloseReport{}, err
 		}
 		return report, nil
@@ -1039,6 +1181,9 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken strin
 		VALUES (?, ?, ?)`, sessionID, confirmed, now); err != nil {
 		return CloseReport{}, err
 	}
+	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "operator_close", sessionID, reason, now); err != nil {
+		return CloseReport{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return CloseReport{}, err
 	}
@@ -1046,15 +1191,24 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID, staffToken strin
 }
 
 // PurgeClosedSession removes the edge's copy only after OperatorClose succeeded.
-func (s *Service) PurgeClosedSession(ctx context.Context, sessionID, staffToken string) error {
-	if staffToken == "" || staffToken != s.StaffToken {
-		return newError(CodeForbidden, "operator approval required")
+// staff_audit rows (and central audit records) survive purge by design.
+func (s *Service) PurgeClosedSession(ctx context.Context, sessionID string, auth StaffAuth, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		return newError(CodeInvalidInput, "reason is required")
 	}
+	if err := s.verifyStaff(auth, "", RoleOperator); err != nil {
+		return err
+	}
+	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	role, err := s.checkStaffSessionScopeTx(ctx, tx, auth, sessionID)
+	if err != nil {
+		return err
+	}
 	var closed string
 	err = tx.QueryRowContext(ctx, `SELECT closed_at FROM session_closures WHERE exam_session_id = ?`, sessionID).Scan(&closed)
 	if err == sql.ErrNoRows {
@@ -1072,7 +1226,7 @@ func (s *Service) PurgeClosedSession(ctx context.Context, sessionID, staffToken 
 	if unsubmitted > 0 {
 		return newError(CodeConflict, "session has unsubmitted sittings")
 	}
-	for _, table := range []string{"outbox", "answer_ops", "events", "quarantine", "transfers", "submissions", "central_hashes", "sittings"} {
+	for _, table := range []string{"outbox", "answer_ops", "events", "quarantine", "transfers", "submissions", "central_hashes", "device_credentials", "sittings"} {
 		query := fmt.Sprintf(`DELETE FROM %s WHERE sitting_id IN (SELECT sitting_id FROM sittings WHERE exam_session_id = ?)`, table)
 		if table == "outbox" {
 			query = `DELETE FROM outbox WHERE exam_session_id = ?`
@@ -1081,7 +1235,30 @@ func (s *Service) PurgeClosedSession(ctx context.Context, sessionID, staffToken 
 			return err
 		}
 	}
+	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "purge_closed_session", sessionID, reason, now); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+func (s *Service) checkStaffSessionScopeTx(ctx context.Context, tx *sql.Tx, auth StaffAuth, sessionID string) (string, error) {
+	role := RoleOperator
+	if acct, ok := s.StaffCredentials[auth.ID]; ok {
+		if acct.Role != "" {
+			role = acct.Role
+		}
+		if acct.InstitutionID != "" {
+			var mismatch int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sittings
+				WHERE exam_session_id = ? AND institution_id <> ?`, sessionID, acct.InstitutionID).Scan(&mismatch); err != nil {
+				return "", err
+			}
+			if mismatch > 0 {
+				return "", newError(CodeForbidden, "staff institution scope mismatch")
+			}
+		}
+	}
+	return role, nil
 }
 
 func nullString(s string) any {
@@ -1107,4 +1284,3 @@ func SortedQuestionIDs(m map[string]string) []string {
 	sort.Strings(ids)
 	return ids
 }
-

@@ -154,8 +154,20 @@ export interface EventAck {
 export interface AuthenticateResponse {
   sitting_id: string;
   exam_session_id: string;
-  client_token: string;
+  device_credential: string;
   epoch: number;
   highest_committed_seq: number;
   state: string;
+}
+
+export interface TransferResponse {
+  transfer_id: string;
+  sitting_id: string;
+  epoch: number;
+  client_token: string;
+  highest_committed_seq: number;
+  transferred_at: string;
+  staff_id: string;
+  reason: string;
+  device_credential?: string;
 }

@@ -8,13 +8,13 @@ import (
 type ErrorCode string
 
 const (
-	CodeInvalidInput    ErrorCode = "INVALID_INPUT"
-	CodeNotFound        ErrorCode = "NOT_FOUND"
-	CodeForbidden       ErrorCode = "FORBIDDEN"
-	CodeConflict        ErrorCode = "CONFLICT"
-	CodeMissingOps      ErrorCode = "MISSING_OPERATIONS"
-	CodeTransferNeeded  ErrorCode = "TRANSFER_REQUIRED"
-	CodeAlreadyClosed   ErrorCode = "SESSION_CLOSED"
+	CodeInvalidInput   ErrorCode = "INVALID_INPUT"
+	CodeNotFound       ErrorCode = "NOT_FOUND"
+	CodeForbidden      ErrorCode = "FORBIDDEN"
+	CodeConflict       ErrorCode = "CONFLICT"
+	CodeMissingOps     ErrorCode = "MISSING_OPERATIONS"
+	CodeTransferNeeded ErrorCode = "TRANSFER_REQUIRED"
+	CodeAlreadyClosed  ErrorCode = "SESSION_CLOSED"
 )
 
 type Error struct {
