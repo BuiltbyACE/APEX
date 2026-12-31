@@ -109,6 +109,7 @@ export interface Receipt {
   answer_hash: string;
   submitted_at: string;
   status: 'SUBMITTED' | 'AWAITING_REVIEW';
+  revision?: number;
 }
 
 export interface SittingSyncState {

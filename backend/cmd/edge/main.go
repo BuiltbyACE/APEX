@@ -23,6 +23,10 @@ func envBool(name string) bool {
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	logger := slog.New(logsafe.NewHandler(os.Stdout))
 	slog.SetDefault(logger)
 
@@ -39,6 +43,7 @@ func main() {
 	sebConfigKey := flag.String("seb-config-key", os.Getenv("APEX_SEB_CONFIG_KEY"), "pinned SEB Config Key")
 	sebCheckHTML := flag.String("seb-check-html", "apps/candidate-web/seb-check.html", "SEB early-check HTML page")
 	syncInterval := flag.Duration("sync-interval", 5*time.Second, "background outbox send interval (0 disables)")
+	deadlineInterval := flag.Duration("deadline-interval", time.Second, "deadline sweep interval (0 disables)")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate path (required in non-dev mode)")
 	tlsKey := flag.String("tls-key", "", "TLS private key path (required in non-dev mode)")
 	flag.Parse()
@@ -47,7 +52,7 @@ func main() {
 	if *staffCredsRaw != "" {
 		if err := json.Unmarshal([]byte(*staffCredsRaw), &staffCreds); err != nil {
 			logger.Error("staff-credentials JSON invalid")
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -68,18 +73,29 @@ func main() {
 	}
 	if err := edge.ValidateConfig(cfg); err != nil {
 		logger.Error("edge startup configuration rejected", "dev_mode", cfg.DevMode)
-		os.Exit(1)
+		return 1
 	}
 
 	srv, err := edge.New(cfg)
 	if err != nil {
 		logger.Error("start edge", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	defer srv.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	sweepCtx, cancelSweep := context.WithCancel(ctx)
+	done, err := srv.StartDeadlineWorker(sweepCtx, *deadlineInterval)
+	if err != nil {
+		logger.Error("deadline worker startup failed", "error", err)
+		cancelSweep()
+		return 1
+	}
+	defer func() {
+		cancelSweep()
+		<-done
+	}()
 
 	if *centralURL != "" && *syncInterval > 0 {
 		go func() {
@@ -122,6 +138,7 @@ func main() {
 	}
 	if errListen != nil && !errors.Is(errListen, http.ErrServerClosed) {
 		logger.Error("http server", "error", errListen)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }

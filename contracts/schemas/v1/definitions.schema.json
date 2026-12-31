@@ -104,7 +104,8 @@
           "description": "SHA-256 of the canonical answer set; see contracts/README.md"
         },
         "submitted_at": { "$ref": "#/$defs/utcDateTime" },
-        "status": { "type": "string", "enum": ["SUBMITTED", "AWAITING_REVIEW"] }
+        "status": { "type": "string", "enum": ["SUBMITTED", "AWAITING_REVIEW"] },
+        "revision": { "type": "integer", "minimum": 1 }
       }
     },
     "quarantineRecord": {

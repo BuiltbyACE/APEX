@@ -236,9 +236,10 @@ func (s *Service) committedOps(ctx context.Context, tx *sql.Tx, sittingID string
 
 func (s *Service) getReceipt(ctx context.Context, tx *sql.Tx, sittingID string) (*contracts.Receipt, error) {
 	var r contracts.Receipt
-	err := tx.QueryRowContext(ctx, `SELECT submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at
-		FROM submissions WHERE sitting_id = ?`, sittingID).Scan(
-		&r.SubmissionID, &r.SittingID, &r.Epoch, &r.FinalSeq, &r.AnswerHash, &r.Status, &r.SubmittedAt)
+	err := tx.QueryRowContext(ctx, `SELECT s.submission_id, s.sitting_id, s.epoch, s.final_seq, s.answer_hash, s.status, s.submitted_at,
+		(SELECT COALESCE(MAX(sr.revision), 1) FROM submission_revisions sr WHERE sr.submission_id = s.submission_id)
+		FROM submissions s WHERE s.sitting_id = ?`, sittingID).Scan(
+		&r.SubmissionID, &r.SittingID, &r.Epoch, &r.FinalSeq, &r.AnswerHash, &r.Status, &r.SubmittedAt, &r.Revision)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -697,7 +698,7 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest, crede
 			fmt.Sprintf("server holds operations only up to seq %d", ack),
 			map[string]int64{"ack_seq": ack, "final_seq": req.FinalSeq})
 	}
-	receipt, err := s.commitSubmission(ctx, tx, st, req.SubmissionID, req.Epoch, req.FinalSeq, now)
+	receipt, err := s.commitSubmission(ctx, tx, st, req.SubmissionID, req.Epoch, req.FinalSeq, "candidate", st.SittingID, "candidate_submit", "candidate submit", now)
 	if err != nil {
 		return contracts.Receipt{}, err
 	}
@@ -707,12 +708,10 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest, crede
 	return receipt, nil
 }
 
-// Finalize is used when the server's deadline is reached. It commits whatever
-// has been saved so far; late offline arrivals are quarantined on ingest.
-// Finalize is intentionally domain-only (no HTTP route). It does NOT verify
-// StaffAuth, check reason non-blank, or write staff_audit yet; before any HTTP
-// route or automated scheduler exposes it, add StaffAuth verification and a
-// staff_audit entry in the same transaction (S-06 / operator tooling gate).
+// Finalize is a domain-only internal primitive (never bound to HTTP and never
+// auto-bound with staff identity; staff HTTP uses FinalizeByStaff with StaffAuth,
+// non-blank reason and staff_audit, and ProcessDueDeadlines uses commitSubmission
+// with actor_type = 'system' and sitting_transitions audit).
 func (s *Service) Finalize(ctx context.Context, sittingID, reason string) (contracts.Receipt, error) {
 	now := s.Now()
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -736,64 +735,19 @@ func (s *Service) Finalize(ctx context.Context, sittingID, reason string) (contr
 	} else if closed {
 		return contracts.Receipt{}, newError(CodeAlreadyClosed, "exam session is closed")
 	}
+	if st.State != "ACTIVE" && st.State != "SUSPENDED" && st.State != "TIME_EXPIRED" {
+		return contracts.Receipt{}, newError(CodeConflict, "sitting is not finalizable in state "+st.State)
+	}
 	seqs, err := s.committedSeqs(ctx, tx, sittingID)
 	if err != nil {
 		return contracts.Receipt{}, err
 	}
 	finalSeq := consecutiveAck(seqs)
-	receipt, err := s.commitSubmission(ctx, tx, st, uuid.NewString(), st.ActiveEpoch, finalSeq, now)
+	receipt, err := s.commitSubmission(ctx, tx, st, uuid.NewString(), st.ActiveEpoch, finalSeq, "system", "edge-finalize", "domain_finalize", reason, now)
 	if err != nil {
-		return contracts.Receipt{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sittings SET state = 'TIME_EXPIRED', updated_at = ? WHERE sitting_id = ?`, now, sittingID); err != nil {
 		return contracts.Receipt{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return contracts.Receipt{}, err
-	}
-	return receipt, nil
-}
-
-func (s *Service) commitSubmission(ctx context.Context, tx *sql.Tx, st Sitting, submissionID string, epoch, finalSeq int64, now string) (contracts.Receipt, error) {
-	ops, err := s.committedOps(ctx, tx, st.SittingID)
-	if err != nil {
-		return contracts.Receipt{}, err
-	}
-	hash, _, err := contracts.CanonicalAnswerHash(st.SittingID, ops)
-	if err != nil {
-		return contracts.Receipt{}, err
-	}
-	var pending int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW'`, st.SittingID).Scan(&pending); err != nil {
-		return contracts.Receipt{}, err
-	}
-	status := "SUBMITTED"
-	if pending > 0 {
-		status = "AWAITING_REVIEW"
-	}
-	receipt := contracts.Receipt{
-		SubmissionID: submissionID,
-		SittingID:    st.SittingID,
-		Epoch:        epoch,
-		FinalSeq:     finalSeq,
-		AnswerHash:   hash,
-		SubmittedAt:  now,
-		Status:       status,
-	}
-	if err := s.V.Validate("receipt", receipt); err != nil {
-		return contracts.Receipt{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO submissions
-		(submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		receipt.SubmissionID, receipt.SittingID, receipt.Epoch, receipt.FinalSeq,
-		receipt.AnswerHash, receipt.Status, receipt.SubmittedAt); err != nil {
-		return contracts.Receipt{}, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE sittings SET state = 'SUBMITTED', updated_at = ? WHERE sitting_id = ?`, now, st.SittingID); err != nil {
-		return contracts.Receipt{}, err
-	}
-	if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "receipt", "receipt:"+receipt.SubmissionID, receipt, now); err != nil {
 		return contracts.Receipt{}, err
 	}
 	return receipt, nil

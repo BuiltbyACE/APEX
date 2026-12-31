@@ -56,6 +56,7 @@ type Receipt struct {
 	AnswerHash   string `json:"answer_hash"`
 	SubmittedAt  string `json:"submitted_at"`
 	Status       string `json:"status"`
+	Revision     int64  `json:"revision,omitempty"`
 }
 
 type EventEnvelope struct {

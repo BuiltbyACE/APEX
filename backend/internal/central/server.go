@@ -18,6 +18,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -497,17 +498,51 @@ func (s *Server) applyItem(ctx context.Context, tx *sql.Tx, item contracts.SyncI
 		if err := s.V.DecodeJSON("receipt", payload, &r); err != nil {
 			return "invalid_payload", item.DedupKey, nil
 		}
+		rRev := r.Revision
+		if rRev == 0 {
+			rRev = 1
+		}
 		dedupKey := "receipt:" + r.SubmissionID
+		if rRev != 1 {
+			dedupKey = "receipt:" + r.SubmissionID + ":" + strconv.FormatInt(rRev, 10)
+		}
 		var existing contracts.Receipt
 		err := tx.QueryRowContext(ctx, `SELECT submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at
 			FROM submissions WHERE sitting_id = ?`, r.SittingID).Scan(
 			&existing.SubmissionID, &existing.SittingID, &existing.Epoch, &existing.FinalSeq,
 			&existing.AnswerHash, &existing.Status, &existing.SubmittedAt)
 		if err == nil {
-			if existing == r {
+			var exRev int64
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision), 1) FROM submission_revisions WHERE submission_id = ?`,
+				existing.SubmissionID).Scan(&exRev); err != nil {
+				return "", dedupKey, err
+			}
+			if existing.SubmissionID != r.SubmissionID || existing.SittingID != r.SittingID ||
+				existing.Epoch != r.Epoch || existing.SubmittedAt != r.SubmittedAt {
+				return "content_conflict", dedupKey, nil
+			}
+			sameTuple := r.FinalSeq == existing.FinalSeq && r.AnswerHash == existing.AnswerHash && r.Status == existing.Status
+			if rRev == exRev {
+				if sameTuple {
+					return "", dedupKey, nil
+				}
+				return "content_conflict", dedupKey, nil
+			}
+			if rRev < exRev {
 				return "", dedupKey, nil
 			}
-			return "content_conflict", dedupKey, nil
+			if _, err := tx.ExecContext(ctx, `UPDATE submissions SET final_seq = ?, answer_hash = ?, status = ? WHERE sitting_id = ?`,
+				r.FinalSeq, r.AnswerHash, r.Status, r.SittingID); err != nil {
+				return "", dedupKey, err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO submission_revisions
+				(submission_id, revision, sitting_id, epoch, final_seq, answer_hash, status, submitted_at, cause, actor_id, reason, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'central_sync', 'central-sync', '', ?)
+				ON CONFLICT (submission_id, revision) DO NOTHING`,
+				r.SubmissionID, rRev, r.SittingID, r.Epoch, r.FinalSeq, r.AnswerHash, r.Status, r.SubmittedAt, now); err != nil {
+				return "", dedupKey, err
+			}
+			return "", dedupKey, nil
 		}
 		if err != sql.ErrNoRows {
 			return "", dedupKey, err
@@ -520,11 +555,21 @@ func (s *Server) applyItem(ctx context.Context, tx *sql.Tx, item contracts.SyncI
 		if err != sql.ErrNoRows {
 			return "", dedupKey, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO submissions
+		if _, err = tx.ExecContext(ctx, `INSERT INTO submissions
 			(submission_id, sitting_id, epoch, final_seq, answer_hash, status, submitted_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			r.SubmissionID, r.SittingID, r.Epoch, r.FinalSeq, r.AnswerHash, r.Status, r.SubmittedAt)
-		return "", dedupKey, err
+			r.SubmissionID, r.SittingID, r.Epoch, r.FinalSeq, r.AnswerHash, r.Status, r.SubmittedAt); err != nil {
+			return "", dedupKey, err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO submission_revisions
+			(submission_id, revision, sitting_id, epoch, final_seq, answer_hash, status, submitted_at, cause, actor_id, reason, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'central_sync', 'central-sync', '', ?)
+			ON CONFLICT (submission_id, revision) DO NOTHING`,
+			r.SubmissionID, rRev, r.SittingID, r.Epoch, r.FinalSeq, r.AnswerHash, r.Status, r.SubmittedAt, now)
+		if err != nil {
+			return "", dedupKey, err
+		}
+		return "", dedupKey, nil
 
 	case "quarantine_record":
 		var q contracts.QuarantineRecord

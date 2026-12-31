@@ -466,7 +466,7 @@ func TestS01TransferRotationOldCredentialAndReceiptAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st, b := h.do(http.MethodGet, h.edgeURL()+"/api/v1/sittings/"+expSit, nil, h.sebHeaders(ar.DeviceCredential)); st != http.StatusOK ||
-		decode[contracts.SittingSyncState](t, b).State != "TIME_EXPIRED" {
+		decode[contracts.SittingSyncState](t, b).State != "SUBMITTED" {
 		t.Fatalf("SyncState on TIME_EXPIRED with valid credential status=%d body=%s", st, string(b))
 	}
 }

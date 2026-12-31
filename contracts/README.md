@@ -9,10 +9,12 @@ schema versions are kept and flagged, never silently dropped, subject to the S-0
 tenant/session binding rule below (mismatching tenant/session fields are rejected
 before version handling). Shared valid and invalid fixtures live in `fixtures/v1/`
 and are executed in both Go (`backend/internal/contracts`) and TypeScript
-(`apps/candidate-web`). There are **15** schema files and **38** cases in
+(`apps/candidate-web`). There are **15** schema files and **40** cases in
 `contract-cases.json`: all 32 original case names are preserved (`transfer-response
 valid` updated in place to include required `staff_id` and `reason`), plus 6 new
-`transfer-response` cases.
+`transfer-response` cases and 2 receipt `revision` cases (38 baseline + 2). The
+`receipt` schema has optional `revision >= 1` (`additionalProperties: false` and
+`required` unchanged, so older receipts without `revision` stay valid).
 
 ## Scope of this milestone
 

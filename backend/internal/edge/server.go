@@ -109,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sittings/{id}/activate", s.activateSitting)
 	mux.HandleFunc("POST /api/v1/sittings/{id}/expire", s.expireSitting)
 	mux.HandleFunc("POST /api/v1/sittings/{id}/time-grant", s.grantTimeSitting)
+	mux.HandleFunc("POST /api/v1/edge/sittings/{id}/finalize", s.finalizeSitting)
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/close", s.closeSession)
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/purge", s.purgeSession)
 	mux.HandleFunc("POST /api/v1/edge/sync/now", s.syncNow)
@@ -690,4 +691,24 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+}
+
+func (s *Server) finalizeSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeStrict(readBody(r), &body); err != nil {
+		writeDomainError(w, domain.NewInvalidInput("invalid request body"))
+		return
+	}
+	receipt, err := s.Service.FinalizeByStaff(r.Context(), r.PathValue("id"), auth, body.Reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, receipt)
 }
