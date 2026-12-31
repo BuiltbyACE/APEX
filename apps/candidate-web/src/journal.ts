@@ -25,6 +25,7 @@ export interface JournalSnapshot {
   submitted?: boolean;
   receipt?: Receipt | null;
   submission_id?: string;
+  review_pending_seqs?: number[];
 }
 
 /** localStorage key for a sitting's durable journal (also holds the client token). */
@@ -53,8 +54,9 @@ export class DurableJournal {
         if (op.seq >= this.nextSeq) this.nextSeq = op.seq + 1;
       }
     } else {
-      this.snapshot = { sitting_id: sittingID, client_token: '', epoch: 1, ack_seq: 0, operations: [] };
+      this.snapshot = { sitting_id: sittingID, client_token: '', epoch: 1, ack_seq: 0, operations: [], review_pending_seqs: [] };
     }
+    this.snapshot.review_pending_seqs = Array.from(new Set(this.snapshot.review_pending_seqs ?? [])).sort((a, b) => a - b);
     this.submitted = Boolean(this.snapshot.submitted || this.snapshot.receipt);
     this.refreshResumeSaveState();
   }
@@ -90,18 +92,27 @@ export class DurableJournal {
       this.snapshot.receipt = state.receipt;
       this.snapshot.submitted = true;
       this.submitted = true;
+      if (state.receipt.status === 'SUBMITTED') {
+        this.snapshot.review_pending_seqs = [];
+      }
     }
     this.persist();
     if (this.submitted) {
-      this.state = 'SAVED';
+      this.state = (state.receipt ? state.receipt.status === 'AWAITING_REVIEW' : false) || this.reviewPendingSeqs().length > 0 ? 'CONFLICT_PENDING_REVIEW' : 'SAVED';
       return [];
     }
     this.refreshResumeSaveState();
     return this.snapshot.operations.filter((op) => op.seq > state.highest_committed_seq);
   }
 
+  private reviewPendingSeqs(): number[] { return this.snapshot.review_pending_seqs ?? []; }
+
   private refreshResumeSaveState(): void {
-    if (this.state === 'TRANSFER_REQUIRED' || this.state === 'CONFLICT_PENDING_REVIEW') return;
+    if (this.state === 'TRANSFER_REQUIRED') return;
+    const hasReview = this.reviewPendingSeqs().length > 0 || this.snapshot.receipt?.status === 'AWAITING_REVIEW';
+    if (this.state === 'CONFLICT_PENDING_REVIEW' && hasReview) return;
+    if (hasReview) { this.state = 'CONFLICT_PENDING_REVIEW'; return; }
+    if (this.state === 'CONFLICT_PENDING_REVIEW') { this.state = 'NOT_YET_RECEIVED'; }
     this.state = this.submitted || this.pendingOperations().length === 0 ? 'SAVED' : 'NOT_YET_RECEIVED';
   }
 
@@ -122,7 +133,7 @@ export class DurableJournal {
   }
 
   pendingOperations(): AnswerOperation[] {
-    return this.snapshot.operations.filter((op) => op.seq > this.snapshot.ack_seq);
+    return this.snapshot.operations.filter((op) => op.seq > this.snapshot.ack_seq && !this.reviewPendingSeqs().includes(op.seq));
   }
 
   buildAnswerBatch(batchID: string): AnswerBatch | null {
@@ -145,8 +156,23 @@ export class DurableJournal {
   }
 
   applyAck(ack: AnswerAck): void {
+    const prevReviewKey = JSON.stringify(this.reviewPendingSeqs());
+    const prevAckSeq = this.snapshot.ack_seq;
+    const reviewSet = new Set(this.reviewPendingSeqs());
+    let sawAfterDeadline = false;
+    for (const c of ack.conflicts) {
+      if (c.reason === 'after_deadline') {
+        reviewSet.add(c.seq);
+        sawAfterDeadline = true;
+      }
+    }
+    if (sawAfterDeadline) {
+      this.snapshot.review_pending_seqs = Array.from(reviewSet).sort((a, b) => a - b);
+    }
     if (ack.ack_seq > this.snapshot.ack_seq) {
       this.snapshot.ack_seq = ack.ack_seq;
+    }
+    if (ack.ack_seq > prevAckSeq || JSON.stringify(this.reviewPendingSeqs()) !== prevReviewKey) {
       this.persist();
     }
     if (ack.status === 'TRANSFER_REQUIRED') {
@@ -157,7 +183,9 @@ export class DurableJournal {
       this.state = 'CONFLICT_PENDING_REVIEW';
       return;
     }
-    if (ack.status === 'ACCEPTED' && this.pendingOperations().length === 0) {
+    if (this.reviewPendingSeqs().length > 0 || this.snapshot.receipt?.status === 'AWAITING_REVIEW') {
+      this.state = 'CONFLICT_PENDING_REVIEW';
+    } else if (ack.status === 'ACCEPTED' && this.pendingOperations().length === 0) {
       this.state = 'SAVED';
     } else {
       this.state = 'NOT_YET_RECEIVED';
@@ -190,7 +218,8 @@ export class DurableJournal {
     this.submitted = true;
     this.snapshot.submitted = true;
     if (receipt) this.snapshot.receipt = receipt;
-    this.state = 'SAVED';
+    if (receipt && receipt.status === 'SUBMITTED') this.snapshot.review_pending_seqs = [];
+    this.state = (receipt?.status ?? this.snapshot.receipt?.status) === 'AWAITING_REVIEW' ? 'CONFLICT_PENDING_REVIEW' : 'SAVED';
     this.persist();
   }
 

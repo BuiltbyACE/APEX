@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,6 +114,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/close", s.closeSession)
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/purge", s.purgeSession)
 	mux.HandleFunc("POST /api/v1/edge/sync/now", s.syncNow)
+	mux.HandleFunc("GET /api/v1/review/queue", s.reviewQueue)
+	mux.HandleFunc("GET /api/v1/quarantine/{id}", s.quarantineDetail)
+	mux.HandleFunc("POST /api/v1/quarantine/{id}/decision", s.quarantineDecision)
 	return mux
 }
 
@@ -711,4 +715,82 @@ func (s *Server) finalizeSitting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, receipt)
+}
+
+func (s *Server) reviewQueue(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	limit, offset := 0, 0
+	if raws, present := q["limit"]; present {
+		if len(raws) != 1 || raws[0] == "" {
+			writeDomainError(w, domain.NewInvalidInput("invalid limit query parameter"))
+			return
+		}
+		v, err := strconv.Atoi(raws[0])
+		if err != nil {
+			writeDomainError(w, domain.NewInvalidInput("invalid limit query parameter"))
+			return
+		}
+		limit = v
+	}
+	if raws, present := q["offset"]; present {
+		if len(raws) != 1 || raws[0] == "" {
+			writeDomainError(w, domain.NewInvalidInput("invalid offset query parameter"))
+			return
+		}
+		v, err := strconv.Atoi(raws[0])
+		if err != nil {
+			writeDomainError(w, domain.NewInvalidInput("invalid offset query parameter"))
+			return
+		}
+		offset = v
+	}
+	page, err := s.Service.ListReviewQueue(r.Context(), domain.ReviewQueueFilter{
+		SittingID:     q.Get("sitting_id"),
+		ExamSessionID: q.Get("exam_session_id"),
+		Disposition:   q.Get("disposition"),
+		Reason:        q.Get("reason"),
+		RecordType:    q.Get("record_type"),
+		Limit:         limit,
+		Offset:        offset,
+	}, auth)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) quarantineDetail(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	detail, err := s.Service.GetQuarantineDetail(r.Context(), r.PathValue("id"), auth)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) quarantineDecision(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	var body domain.ReviewDecisionInput
+	if err := decodeStrict(readBody(r), &body); err != nil {
+		writeDomainError(w, domain.NewInvalidInput("invalid request body"))
+		return
+	}
+	res, err := s.Service.DecideQuarantine(r.Context(), r.PathValue("id"), body, auth)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

@@ -581,14 +581,31 @@ func (s *Server) applyItem(ctx context.Context, tx *sql.Tx, item contracts.SyncI
 		if err != nil {
 			return "invalid_payload", dedupKey, nil
 		}
-		var exSitting, exReason, exType, exRawKey string
-		err = tx.QueryRowContext(ctx, `SELECT sitting_id, reason, record_type, raw_key FROM quarantine WHERE quarantine_id = ?`,
-			q.QuarantineID).Scan(&exSitting, &exReason, &exType, &exRawKey)
+		var exSitting, exReason, exType, exRawKey, exDisposition string
+		err = tx.QueryRowContext(ctx, `SELECT sitting_id, reason, record_type, raw_key, disposition FROM quarantine WHERE quarantine_id = ?`,
+			q.QuarantineID).Scan(&exSitting, &exReason, &exType, &exRawKey, &exDisposition)
 		if err == nil {
-			if exSitting == q.SittingID && exReason == q.Reason && exType == q.RecordType && exRawKey == string(rawKey) {
-				return "", dedupKey, nil
+			if !(exSitting == q.SittingID && exReason == q.Reason && exType == q.RecordType && exRawKey == string(rawKey)) {
+				return "content_conflict", dedupKey, nil
 			}
-			return "content_conflict", dedupKey, nil
+			switch {
+			case exDisposition == q.Disposition:
+				return "", dedupKey, nil
+			case exDisposition == "PENDING_REVIEW" && (q.Disposition == "ACCEPTED" || q.Disposition == "REJECTED"):
+				storedPayload, err := canonicalBytes(q)
+				if err != nil {
+					return "", dedupKey, err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE quarantine SET disposition = ?, raw_json = ? WHERE quarantine_id = ?`,
+					q.Disposition, string(storedPayload), q.QuarantineID); err != nil {
+					return "", dedupKey, err
+				}
+				return "", dedupKey, nil
+			case (exDisposition == "ACCEPTED" || exDisposition == "REJECTED") && q.Disposition == "PENDING_REVIEW":
+				return "", dedupKey, nil
+			default:
+				return "content_conflict", dedupKey, nil
+			}
 		}
 		if err != sql.ErrNoRows {
 			return "", dedupKey, err
@@ -693,7 +710,7 @@ func (s *Server) centralQuarantineTx(ctx context.Context, tx *sql.Tx, item contr
 }
 
 func computeAnswerHashes(ctx context.Context, tx *sql.Tx) (map[string]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT sitting_id FROM submissions`)
+	rows, err := tx.QueryContext(ctx, `SELECT sitting_id FROM answer_ops UNION SELECT sitting_id FROM submissions`)
 	if err != nil {
 		return nil, err
 	}

@@ -1696,3 +1696,1642 @@ func TestL02CentralReceiptRevisionCompatibility(t *testing.T) {
 		t.Fatalf("central revisions changed immutable submitted_at=%s want %s", got, subAt)
 	}
 }
+
+type l04QMeta struct {
+	Sit     string
+	Session string
+	Disp    string
+	Reason  string
+	RType   string
+}
+
+type l04Snapshot struct {
+	Decisions   int
+	Audit       int
+	Outbox      int
+	OutboxIndex int
+	Revisions   int
+	Quarantine  int
+	AnswerOps   int
+	Mutation    int
+}
+
+func l04StaffHeaders(id, secret string) map[string]string {
+	return map[string]string{"X-Staff-ID": id, "X-Staff-Token": secret}
+}
+
+func l04QueueURL(h *harness, rawQuery string) string {
+	u := h.edgeURL() + "/api/v1/review/queue"
+	if rawQuery != "" {
+		u += "?" + rawQuery
+	}
+	return u
+}
+
+func l04DetailURL(h *harness, qid string) string {
+	return h.edgeURL() + "/api/v1/quarantine/" + qid
+}
+
+func l04DecisionURL(h *harness, qid string) string {
+	return h.edgeURL() + "/api/v1/quarantine/" + qid + "/decision"
+}
+
+func l04JSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal json: %v", err)
+	}
+	return string(b)
+}
+
+func l04PayloadMap(t *testing.T, v any) map[string]any {
+	t.Helper()
+	m := map[string]any{}
+	if err := json.Unmarshal([]byte(l04JSON(t, v)), &m); err != nil {
+		t.Fatalf("unmarshal payload map: %v", err)
+	}
+	return m
+}
+
+func l04InsertQuarantine(t *testing.T, h *harness, sit, reason, recordType, disposition string, raw map[string]any, quarantinedAt string) string {
+	t.Helper()
+	qid := uuid.NewString()
+	rec := contracts.QuarantineRecord{
+		QuarantineID:  qid,
+		SittingID:     sit,
+		Reason:        reason,
+		RecordType:    recordType,
+		RawPayload:    raw,
+		QuarantinedAt: quarantinedAt,
+		Disposition:   disposition,
+	}
+	rawKey := l04JSON(t, raw)
+	rawJSON := l04JSON(t, rec)
+	if _, err := h.edgeSrv.Service.DB.ExecContext(context.Background(), `INSERT INTO quarantine
+		(quarantine_id, sitting_id, reason, record_type, raw_key, raw_json, quarantined_at, disposition)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		qid, sit, reason, recordType, rawKey, rawJSON, quarantinedAt, disposition); err != nil {
+		t.Fatalf("insert l04 quarantine: %v", err)
+	}
+	return qid
+}
+
+func l04AnswerRaw(sit string, epoch, seq int, val string) map[string]any {
+	return map[string]any{
+		"sitting_id":  sit,
+		"epoch":       epoch,
+		"seq":         seq,
+		"question_id": testQuestion(int(seq)),
+		"value":       val,
+		"client_time": contracts.UTCNow(),
+	}
+}
+
+func l04MutationSeq(t *testing.T, h *harness, sit string) int {
+	t.Helper()
+	return scalarInt(t, context.Background(), h.edgeSrv.Service.DB,
+		`SELECT COALESCE((SELECT mutation_seq FROM sitting_health WHERE sitting_id = ?), 0)`, sit)
+}
+
+func l04TakeSnapshot(t *testing.T, h *harness, sit string) l04Snapshot {
+	t.Helper()
+	ctx := context.Background()
+	db := h.edgeSrv.Service.DB
+	return l04Snapshot{
+		Decisions:   scalarInt(t, ctx, db, `SELECT COUNT(*) FROM review_decisions`),
+		Audit:       scalarInt(t, ctx, db, `SELECT COUNT(*) FROM staff_audit`),
+		Outbox:      scalarInt(t, ctx, db, `SELECT COUNT(*) FROM outbox`),
+		OutboxIndex: scalarInt(t, ctx, db, `SELECT COUNT(*) FROM outbox_index`),
+		Revisions:   scalarInt(t, ctx, db, `SELECT COUNT(*) FROM submission_revisions`),
+		Quarantine:  scalarInt(t, ctx, db, `SELECT COUNT(*) FROM quarantine`),
+		AnswerOps:   scalarInt(t, ctx, db, `SELECT COUNT(*) FROM answer_ops WHERE sitting_id = ?`, sit),
+		Mutation:    l04MutationSeq(t, h, sit),
+	}
+}
+
+func l04QuarantineRowState(t *testing.T, h *harness, qid string) string {
+	t.Helper()
+	return l02QueryString(t, h.edgeSrv.Service.DB,
+		`SELECT disposition || '|' || raw_key || '|' || quarantined_at || '|' || raw_json FROM quarantine WHERE quarantine_id = ?`, qid)
+}
+
+func l04PendingBySeq(t *testing.T, h *harness, sit string) map[int64]string {
+	t.Helper()
+	rows, err := h.edgeSrv.Service.DB.QueryContext(context.Background(),
+		`SELECT raw_json FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW' AND record_type = 'answer_operation'`, sit)
+	if err != nil {
+		t.Fatalf("query pending quarantine: %v", err)
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var rawJSON string
+		if err := rows.Scan(&rawJSON); err != nil {
+			t.Fatalf("scan raw_json: %v", err)
+		}
+		var rec contracts.QuarantineRecord
+		if err := json.Unmarshal([]byte(rawJSON), &rec); err != nil {
+			t.Fatalf("unmarshal quarantine raw_json: %v", err)
+		}
+		var seq int64
+		switch v := rec.RawPayload["seq"].(type) {
+		case float64:
+			seq = int64(v)
+		case int64:
+			seq = v
+		default:
+			t.Fatalf("quarantine %s raw payload missing numeric seq", rec.QuarantineID)
+		}
+		out[seq] = rec.QuarantineID
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("pending quarantine rows: %v", err)
+	}
+	return out
+}
+
+func l04DecideOK(t *testing.T, h *harness, qid string, in domain.ReviewDecisionInput, hdr map[string]string) domain.ReviewDecisionResult {
+	t.Helper()
+	st, body := h.do(http.MethodPost, l04DecisionURL(h, qid), in, hdr)
+	if st != http.StatusOK {
+		t.Fatalf("decision status=%d want 200 body=%s", st, string(body))
+	}
+	return decode[domain.ReviewDecisionResult](t, body)
+}
+
+func l04DecideErr(t *testing.T, h *harness, qid string, in domain.ReviewDecisionInput, hdr map[string]string, wantStatus int, wantCode string) string {
+	t.Helper()
+	st, body := h.do(http.MethodPost, l04DecisionURL(h, qid), in, hdr)
+	if st != wantStatus {
+		t.Fatalf("decision status=%d want %d body=%s", st, wantStatus, string(body))
+	}
+	var e domain.Error
+	if err := json.Unmarshal(body, &e); err != nil {
+		t.Fatalf("decode error body %s: %v", string(body), err)
+	}
+	if wantCode != "" && string(e.Code) != wantCode {
+		t.Fatalf("decision error code=%s want %s body=%s", string(e.Code), wantCode, string(body))
+	}
+	return e.Message
+}
+
+func l04CanonicalHash(t *testing.T, sit string, ops []contracts.AnswerOperation) string {
+	t.Helper()
+	h, _, err := contracts.CanonicalAnswerHash(sit, ops)
+	if err != nil {
+		t.Fatalf("CanonicalAnswerHash: %v", err)
+	}
+	return h
+}
+
+func l04CentralQuarantineBatch(t *testing.T, q contracts.QuarantineRecord, obID string) contracts.SyncBatch {
+	t.Helper()
+	return contracts.SyncBatch{
+		SyncID:        uuid.NewString(),
+		EdgeDeviceID:  "edge-l04-central",
+		ExamSessionID: sessionID,
+		SentAt:        contracts.UTCNow(),
+		Items: []contracts.SyncItem{{
+			OutboxID: obID,
+			ItemType: "quarantine_record",
+			DedupKey: "quarantine:" + q.QuarantineID,
+			Payload:  l04PayloadMap(t, q),
+		}},
+	}
+}
+
+func l04CentralApply(t *testing.T, h *harness, batch contracts.SyncBatch) contracts.SyncAck {
+	t.Helper()
+	ack, err := h.centralSrv.Apply(context.Background(), batch)
+	if err != nil {
+		t.Fatalf("central Apply: %v", err)
+	}
+	return ack
+}
+
+func l04AssertItemAccepted(t *testing.T, ack contracts.SyncAck, obID string) {
+	t.Helper()
+	if len(ack.AcceptedOutboxIDs) != 1 || ack.AcceptedOutboxIDs[0] != obID || len(ack.Conflicts) != 0 {
+		t.Fatalf("want item %s accepted with 0 conflicts, got accepted=%v conflicts=%+v", obID, ack.AcceptedOutboxIDs, ack.Conflicts)
+	}
+}
+
+func l04AssertItemConflict(t *testing.T, ack contracts.SyncAck, obID, reason, wantDedup string) {
+	t.Helper()
+	if len(ack.AcceptedOutboxIDs) != 0 || len(ack.Conflicts) != 1 {
+		t.Fatalf("want single conflict, got accepted=%v conflicts=%+v", ack.AcceptedOutboxIDs, ack.Conflicts)
+	}
+	c := ack.Conflicts[0]
+	if c.OutboxID != obID || c.Reason != reason || c.DedupKey != wantDedup {
+		t.Fatalf("conflict=%+v want outbox=%s reason=%s dedup=%s", c, obID, reason, wantDedup)
+	}
+}
+
+func l04CentralAnswerItem(t *testing.T, op contracts.AnswerOperation) contracts.SyncItem {
+	t.Helper()
+	return contracts.SyncItem{
+		OutboxID: uuid.NewString(),
+		ItemType: "answer_operation",
+		DedupKey: op.SittingID + "/answer/" + op.QuestionID,
+		Payload:  l04PayloadMap(t, op),
+	}
+}
+
+func l04CentralReceiptItem(subID, sitID, status, hash string, finalSeq int) contracts.SyncItem {
+	return contracts.SyncItem{
+		OutboxID: uuid.NewString(),
+		ItemType: "receipt",
+		DedupKey: "receipt:" + subID,
+		Payload: map[string]any{
+			"submission_id": subID,
+			"sitting_id":    sitID,
+			"epoch":         1,
+			"final_seq":     finalSeq,
+			"answer_hash":   hash,
+			"submitted_at":  "2026-12-30T03:00:00Z",
+			"status":        status,
+			"revision":      1,
+		},
+	}
+}
+
+func l04DrainEdge(t *testing.T, h *harness) {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < 60; i++ {
+		pending := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL`)
+		if pending == 0 {
+			return
+		}
+		n, err := h.edgeSrv.Sender.SendOnce(ctx)
+		if err != nil {
+			t.Fatalf("SendOnce drain error: %v", err)
+		}
+		if n == 0 {
+			t.Fatalf("SendOnce sent 0 with %d pending outbox rows", pending)
+		}
+	}
+	if pending := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL`); pending != 0 {
+		t.Fatalf("outbox still has %d pending rows after bounded drain", pending)
+	}
+}
+
+func TestL04ReviewQueueFiltersAuthAndTenantScope(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	ctx := context.Background()
+
+	otherInst := uuid.NewString()
+	otherStaffID, otherStaffSecret := "invigilator-other", "other-staff-secret"
+	viewerID, viewerSecret := "viewer-1", "viewer-secret"
+	extraStaff := map[string]domain.StaffAccount{
+		otherStaffID: {Secret: otherStaffSecret, Role: domain.RoleInvigilator, InstitutionID: otherInst},
+		viewerID:     {Secret: viewerSecret, Role: "viewer", InstitutionID: institution},
+	}
+	for id, acct := range extraStaff {
+		h.edgeSrv.StaffCredentials[id] = acct
+		h.edgeSrv.Service.StaffCredentials[id] = acct
+	}
+
+	sitA := uuid.NewString()
+	sitB, sessB := uuid.NewString(), uuid.NewString()
+	sitBulk := uuid.NewString()
+	sitOther, sessOther := uuid.NewString(), uuid.NewString()
+	provisionState(t, h, sitA, "CODE-L04-QA-"+uuid.NewString(), "ACTIVE")
+	if _, err := h.edgeSrv.Service.ProvisionSitting(ctx, sitB, "CODE-L04-QB-"+uuid.NewString(), sessB, institution, uuid.NewString(), ""); err != nil {
+		t.Fatalf("provision sitB: %v", err)
+	}
+	provisionState(t, h, sitBulk, "CODE-L04-QBULK-"+uuid.NewString(), "ACTIVE")
+	if _, err := h.edgeSrv.Service.ProvisionSitting(ctx, sitOther, "CODE-L04-QO-"+uuid.NewString(), sessOther, otherInst, uuid.NewString(), ""); err != nil {
+		t.Fatalf("provision sitOther: %v", err)
+	}
+
+	metaByID := map[string]l04QMeta{}
+	addQ := func(sit, sess, reason, rtype, disp, ts string, raw map[string]any) string {
+		id := l04InsertQuarantine(t, h, sit, reason, rtype, disp, raw, ts)
+		metaByID[id] = l04QMeta{Sit: sit, Session: sess, Disp: disp, Reason: reason, RType: rtype}
+		return id
+	}
+
+	const ts10 = "2026-12-30T00:00:10Z"
+	q1 := addQ(sitA, sessionID, "after_deadline", "answer_operation", "PENDING_REVIEW", ts10, l04AnswerRaw(sitA, 1, 11, "v1"))
+	q2 := addQ(sitA, sessionID, "after_deadline", "answer_operation", "PENDING_REVIEW", ts10, l04AnswerRaw(sitA, 1, 12, "v2"))
+	q3 := addQ(sitA, sessionID, "after_deadline", "answer_operation", "ACCEPTED", ts10, l04AnswerRaw(sitA, 1, 13, "v3"))
+	q6 := addQ(sitB, sessB, "after_deadline", "answer_operation", "PENDING_REVIEW", "2026-12-30T00:00:15Z", l04AnswerRaw(sitB, 1, 14, "v6"))
+	q4 := addQ(sitA, sessionID, "stale_epoch", "answer_operation", "REJECTED", "2026-12-30T00:00:20Z", l04AnswerRaw(sitA, 1, 15, "v4"))
+	q5 := addQ(sitA, sessionID, "unknown_schema_version", "event_envelope", "PENDING_REVIEW", "2026-12-30T00:00:30Z",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitA, "schema_version": 2})
+	qOther := addQ(sitOther, sessOther, "after_deadline", "answer_operation", "PENDING_REVIEW", "2026-12-30T00:00:05Z", l04AnswerRaw(sitOther, 1, 77, "other-inst"))
+
+	baseBulk := time.Date(2026, 12, 30, 2, 0, 0, 0, time.UTC)
+	bulkIDs := make([]string, 0, 505)
+	for i := 0; i < 505; i++ {
+		ts := baseBulk.Add(time.Duration(i) * time.Second).UTC().Format(time.RFC3339Nano)
+		id := addQ(sitBulk, sessionID, "content_conflict", "transfer", "PENDING_REVIEW", ts,
+			map[string]any{"bulk_seq": i, "sitting_id": sitBulk})
+		bulkIDs = append(bulkIDs, id)
+	}
+
+	type tsID struct{ ts, id string }
+	head := []tsID{
+		{ts10, q1}, {ts10, q2}, {ts10, q3},
+		{"2026-12-30T00:00:15Z", q6},
+		{"2026-12-30T00:00:20Z", q4},
+		{"2026-12-30T00:00:30Z", q5},
+	}
+	sort.Slice(head, func(i, j int) bool {
+		if head[i].ts != head[j].ts {
+			return head[i].ts < head[j].ts
+		}
+		return head[i].id < head[j].id
+	})
+	expectedFull := make([]string, 0, 511)
+	for _, p := range head {
+		expectedFull = append(expectedFull, p.id)
+	}
+	expectedFull = append(expectedFull, bulkIDs...)
+
+	// Auth failures: missing, wrong, mismatched, disallowed role -> 403.
+	if st, _ := h.do(http.MethodGet, l04QueueURL(h, ""), nil, nil); st != http.StatusForbidden {
+		t.Fatalf("queue no token status=%d want 403", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04QueueURL(h, ""), nil, l04StaffHeaders(invigilatorID, "wrong-secret")); st != http.StatusForbidden {
+		t.Fatalf("queue wrong token status=%d want 403", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04QueueURL(h, ""), nil, l04StaffHeaders("not-the-owner", invigilatorSecret)); st != http.StatusForbidden {
+		t.Fatalf("queue mismatched X-Staff-ID status=%d want 403", st)
+	}
+	viewerHdr := l04StaffHeaders(viewerID, viewerSecret)
+	if st, _ := h.do(http.MethodGet, l04QueueURL(h, ""), nil, viewerHdr); st != http.StatusForbidden {
+		t.Fatalf("queue disallowed role status=%d want 403", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04DetailURL(h, q1), nil, viewerHdr); st != http.StatusForbidden {
+		t.Fatalf("detail disallowed role status=%d want 403", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04QueueURL(h, ""), nil, h.operatorHeaders()); st != http.StatusOK {
+		t.Fatalf("queue operator role status=%d want 200", st)
+	}
+
+	// Invalid filters and limit/offset parsing -> 400.
+	badQueries := []string{
+		"disposition=BOGUS",
+		"disposition=pending_review",
+		"reason=bogus_reason",
+		"record_type=bogus_type",
+		"limit=-1",
+		"offset=-1",
+		"limit=abc",
+		"offset=abc",
+		"limit=",
+		"offset=",
+		"limit=1&limit=2",
+		"offset=0&offset=1",
+	}
+	for _, rawQ := range badQueries {
+		if st, body := h.do(http.MethodGet, l04QueueURL(h, rawQ), nil, h.staffHeaders()); st != http.StatusBadRequest {
+			t.Fatalf("queue bad query %s status=%d want 400 body=%s", rawQ, st, string(body))
+		}
+	}
+	if _, err := h.edgeSrv.Service.ListReviewQueue(ctx, domain.ReviewQueueFilter{Limit: -1}, domain.StaffAuth{ID: invigilatorID, Secret: invigilatorSecret}); err == nil || domain.HTTPStatus(err) != http.StatusBadRequest {
+		t.Fatalf("domain ListReviewQueue negative limit err=%v want 400", err)
+	}
+	if _, err := h.edgeSrv.Service.ListReviewQueue(ctx, domain.ReviewQueueFilter{Offset: -1}, domain.StaffAuth{ID: invigilatorID, Secret: invigilatorSecret}); err == nil || domain.HTTPStatus(err) != http.StatusBadRequest {
+		t.Fatalf("domain ListReviewQueue negative offset err=%v want 400", err)
+	}
+
+	checkQueue := func(rawQ string, hdr map[string]string, wantIDs []string) domain.ReviewQueuePage {
+		t.Helper()
+		st, body := h.do(http.MethodGet, l04QueueURL(h, rawQ), nil, hdr)
+		if st != http.StatusOK {
+			t.Fatalf("queue %s status=%d want 200 body=%s", rawQ, st, string(body))
+		}
+		page := decode[domain.ReviewQueuePage](t, body)
+		if page.Items == nil {
+			t.Fatalf("queue %s returned nil items slice (want non-nil)", rawQ)
+		}
+		if page.Total != len(wantIDs) {
+			t.Fatalf("queue %s total=%d want %d", rawQ, page.Total, len(wantIDs))
+		}
+		start := page.Offset
+		if start > len(wantIDs) {
+			start = len(wantIDs)
+		}
+		end := start + page.Limit
+		if end > len(wantIDs) {
+			end = len(wantIDs)
+		}
+		if len(page.Items) != end-start {
+			t.Fatalf("queue %s len(items)=%d want %d (limit=%d offset=%d)", rawQ, len(page.Items), end-start, page.Limit, page.Offset)
+		}
+		for i := 0; i < end-start; i++ {
+			if page.Items[i].QuarantineID != wantIDs[start+i] {
+				t.Fatalf("queue %s item[%d] id=%s want %s", rawQ, i, page.Items[i].QuarantineID, wantIDs[start+i])
+			}
+		}
+		return page
+	}
+	filterIDs := func(pred func(l04QMeta) bool) []string {
+		out := []string{}
+		for _, id := range expectedFull {
+			if pred(metaByID[id]) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+
+	// Default limit 100, explicit limit=0 default, clamp 500, offset paging, tie-break order.
+	pDef := checkQueue("", h.staffHeaders(), expectedFull)
+	if pDef.Limit != 100 || pDef.Offset != 0 || len(pDef.Items) != 100 {
+		t.Fatalf("default page limit=%d offset=%d len=%d want 100/0/100", pDef.Limit, pDef.Offset, len(pDef.Items))
+	}
+	if p0 := checkQueue("limit=0", h.staffHeaders(), expectedFull); p0.Limit != 100 {
+		t.Fatalf("limit=0 resolved limit=%d want 100", p0.Limit)
+	}
+	pClamp := checkQueue("limit=9999", h.staffHeaders(), expectedFull)
+	if pClamp.Limit != 500 || len(pClamp.Items) != 500 {
+		t.Fatalf("clamped page limit=%d len=%d want 500/500", pClamp.Limit, len(pClamp.Items))
+	}
+	pSecond := checkQueue("limit=500&offset=500", h.staffHeaders(), expectedFull)
+	if pSecond.Offset != 500 || len(pSecond.Items) != 11 {
+		t.Fatalf("second page offset=%d len=%d want 500/11", pSecond.Offset, len(pSecond.Items))
+	}
+	pSlice := checkQueue("limit=7&offset=3", h.staffHeaders(), expectedFull)
+	for i := 0; i < 7; i++ {
+		if pSlice.Items[i].QuarantineID != expectedFull[3+i] {
+			t.Fatalf("offset slice mismatch at %d", i)
+		}
+	}
+	// Explicit (quarantined_at, quarantine_id) tie-break at ts10 among q1, q2, q3.
+	ts10Set := map[string]bool{q1: true, q2: true, q3: true}
+	gotTS10 := []string{}
+	for _, it := range pDef.Items {
+		if ts10Set[it.QuarantineID] {
+			gotTS10 = append(gotTS10, it.QuarantineID)
+		}
+	}
+	sort.Strings(gotTS10)
+	wantTS10 := []string{q1, q2, q3}
+	sort.Strings(wantTS10)
+	for i := range wantTS10 {
+		if gotTS10[i] != wantTS10[i] {
+			t.Fatalf("tie-break order mismatch got=%v want=%v", gotTS10, wantTS10)
+		}
+	}
+
+	// Every filter dimension and combinations.
+	checkQueue("sitting_id="+sitA, h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Sit == sitA }))
+	checkQueue("exam_session_id="+sessB, h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Session == sessB }))
+	checkQueue("exam_session_id="+uuid.NewString(), h.staffHeaders(), nil)
+	checkQueue("disposition=ACCEPTED", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Disp == "ACCEPTED" }))
+	checkQueue("disposition=REJECTED", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Disp == "REJECTED" }))
+	checkQueue("disposition=PENDING_REVIEW", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Disp == "PENDING_REVIEW" }))
+	checkQueue("reason=after_deadline", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Reason == "after_deadline" }))
+	checkQueue("reason=stale_epoch", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.Reason == "stale_epoch" }))
+	checkQueue("record_type=event_envelope", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.RType == "event_envelope" }))
+	pTr := checkQueue("record_type=transfer&limit=500", h.staffHeaders(), filterIDs(func(m l04QMeta) bool { return m.RType == "transfer" }))
+	for _, it := range pTr.Items {
+		if it.RecordType != "transfer" {
+			t.Fatalf("record_type filter leaked type %s", it.RecordType)
+		}
+	}
+	checkQueue("sitting_id="+sitA+"&disposition=PENDING_REVIEW&reason=after_deadline&record_type=answer_operation",
+		h.staffHeaders(), filterIDs(func(m l04QMeta) bool {
+			return m.Sit == sitA && m.Disp == "PENDING_REVIEW" && m.Reason == "after_deadline" && m.RType == "answer_operation"
+		}))
+
+	// Institution scoping: default staff never sees other-institution rows even filtering by its sitting_id.
+	for _, id := range expectedFull {
+		if id == qOther {
+			t.Fatal("expectedFull accidentally contains qOther")
+		}
+	}
+	pCross := checkQueue("sitting_id="+sitOther, h.staffHeaders(), []string{})
+	if pCross.Total != 0 || len(pCross.Items) != 0 {
+		t.Fatalf("cross-tenant sitting filter total=%d len=%d want 0/0", pCross.Total, len(pCross.Items))
+	}
+	stCrossBody, bodyCrossRaw := h.do(http.MethodGet, l04QueueURL(h, "sitting_id="+sitOther), nil, h.staffHeaders())
+	if stCrossBody != http.StatusOK || !strings.Contains(string(bodyCrossRaw), `"items":[]`) {
+		t.Fatalf("cross-tenant empty items must serialize as []: status=%d body=%s", stCrossBody, string(bodyCrossRaw))
+	}
+	otherHdr := l04StaffHeaders(otherStaffID, otherStaffSecret)
+	pOtherOnly := checkQueue("", otherHdr, []string{qOther})
+	if len(pOtherOnly.Items) != 1 || pOtherOnly.Items[0].QuarantineID != qOther {
+		t.Fatalf("other institution staff queue wrong items: %+v", pOtherOnly.Items)
+	}
+	checkQueue("exam_session_id="+sessionID, otherHdr, []string{})
+	checkQueue("sitting_id="+sitA, otherHdr, []string{})
+
+	// Detail: missing 404, cross-tenant 403, own 200 with non-nil empty decisions, operator 200.
+	if st, _ := h.do(http.MethodGet, l04DetailURL(h, uuid.NewString()), nil, h.staffHeaders()); st != http.StatusNotFound {
+		t.Fatalf("detail missing status=%d want 404", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04DetailURL(h, qOther), nil, h.staffHeaders()); st != http.StatusForbidden {
+		t.Fatalf("detail cross-tenant status=%d want 403", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04DetailURL(h, q1), nil, nil); st != http.StatusForbidden {
+		t.Fatalf("detail no auth status=%d want 403", st)
+	}
+	stDet, bodyDet := h.do(http.MethodGet, l04DetailURL(h, q1), nil, h.staffHeaders())
+	if stDet != http.StatusOK {
+		t.Fatalf("detail own status=%d want 200 body=%s", stDet, string(bodyDet))
+	}
+	det := decode[domain.QuarantineDetail](t, bodyDet)
+	if det.Item.QuarantineID != q1 || det.Item.Disposition != "PENDING_REVIEW" || det.Decisions == nil || len(det.Decisions) != 0 {
+		t.Fatalf("detail own unexpected payload: %+v", det)
+	}
+	if !strings.Contains(string(bodyDet), `"decisions":[]`) {
+		t.Fatalf("detail decisions must serialize as [] when empty: %s", string(bodyDet))
+	}
+	if st, _ := h.do(http.MethodGet, l04DetailURL(h, q1), nil, h.operatorHeaders()); st != http.StatusOK {
+		t.Fatalf("detail operator status=%d want 200", st)
+	}
+	if st, _ := h.do(http.MethodGet, l04DetailURL(h, qOther), nil, otherHdr); st != http.StatusOK {
+		t.Fatalf("detail other staff on own tenant status=%d want 200", st)
+	}
+
+	// Locked old finalize route stays 404 (real staff finalize lives under /api/v1/edge/...).
+	if st, _ := h.do(http.MethodPost, h.edgeURL()+"/api/v1/sittings/"+sitA+"/finalize", map[string]string{"reason": "locked route"}, h.staffHeaders()); st != http.StatusNotFound {
+		t.Fatalf("locked old finalize route status=%d want 404", st)
+	}
+}
+
+func TestL04DecideValidationReplayAndOrderErrors(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	ctx := context.Background()
+
+	otherInst, sessOther, sessClosed := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	otherStaffID, otherStaffSecret := "invigilator-other-dec", "other-dec-secret"
+	viewerID, viewerSecret := "viewer-dec", "viewer-dec-secret"
+	extraStaff := map[string]domain.StaffAccount{
+		otherStaffID: {Secret: otherStaffSecret, Role: domain.RoleInvigilator, InstitutionID: otherInst},
+		viewerID:     {Secret: viewerSecret, Role: "auditor", InstitutionID: institution},
+	}
+	for id, acct := range extraStaff {
+		h.edgeSrv.StaffCredentials[id] = acct
+		h.edgeSrv.Service.StaffCredentials[id] = acct
+	}
+
+	sitA := uuid.NewString()
+	sitOther := uuid.NewString()
+	sitClosed := uuid.NewString()
+	provisionState(t, h, sitA, "CODE-L04-DVA-"+uuid.NewString(), "ACTIVE")
+	if _, err := h.edgeSrv.Service.ProvisionSitting(ctx, sitOther, "CODE-L04-DVO-"+uuid.NewString(), sessOther, otherInst, uuid.NewString(), ""); err != nil {
+		t.Fatalf("provision sitOther: %v", err)
+	}
+	if _, err := h.edgeSrv.Service.ProvisionSitting(ctx, sitClosed, "CODE-L04-DVC-"+uuid.NewString(), sessClosed, institution, uuid.NewString(), ""); err != nil {
+		t.Fatalf("provision sitClosed: %v", err)
+	}
+
+	qVal := l04InsertQuarantine(t, h, sitA, "unknown_schema_version", "event_envelope", "PENDING_REVIEW",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitA, "schema_version": 2}, "2026-12-30T01:00:00Z")
+	qAuth := l04InsertQuarantine(t, h, sitA, "after_deadline", "event_envelope", "PENDING_REVIEW",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitA, "schema_version": 2}, "2026-12-30T01:00:01Z")
+	qReplay := l04InsertQuarantine(t, h, sitA, "content_conflict", "event_envelope", "PENDING_REVIEW",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitA, "note": "replay"}, "2026-12-30T01:00:02Z")
+	qTerm := l04InsertQuarantine(t, h, sitA, "after_deadline", "answer_operation", "ACCEPTED",
+		l04AnswerRaw(sitA, 1, 51, "already"), "2026-12-30T01:00:03Z")
+	qRowDecided := l04InsertQuarantine(t, h, sitA, "after_deadline", "event_envelope", "PENDING_REVIEW",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitA}, "2026-12-30T01:00:04Z")
+	qOther := l04InsertQuarantine(t, h, sitOther, "after_deadline", "event_envelope", "PENDING_REVIEW",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitOther}, "2026-12-30T01:00:05Z")
+	qClosed := l04InsertQuarantine(t, h, sitClosed, "after_deadline", "event_envelope", "PENDING_REVIEW",
+		map[string]any{"event_id": uuid.NewString(), "sitting_id": sitClosed}, "2026-12-30T01:00:06Z")
+
+	// 1. HTTP body/input validation -> 400 with zero decision rows.
+	snapStart := l04TakeSnapshot(t, h, sitA)
+	badInputs := []domain.ReviewDecisionInput{
+		{DecisionID: "not-a-uuid", Decision: "REJECTED", Reason: "ok"},
+		{DecisionID: "", Decision: "REJECTED", Reason: "ok"},
+		{DecisionID: uuid.NewString(), Decision: "ACCEPT", Reason: "ok"},
+		{DecisionID: uuid.NewString(), Decision: "accepted", Reason: "ok"},
+		{DecisionID: uuid.NewString(), Decision: "", Reason: "ok"},
+		{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: ""},
+		{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: " \t\n  "},
+		{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: strings.Repeat("é", 2001)},
+	}
+	for i, in := range badInputs {
+		msg := l04DecideErr(t, h, qVal, in, h.staffHeaders(), http.StatusBadRequest, "INVALID_INPUT")
+		if msg == "" {
+			t.Fatalf("bad input %d returned empty message", i)
+		}
+	}
+	rawBadBodies := [][]byte{
+		[]byte(`{"decision_id":"` + uuid.NewString() + `","decision":"REJECTED","reason":"ok","unknown_field":1}`),
+		[]byte(`{"decision_id":"` + uuid.NewString() + `","decision":"REJECTED","reason":"ok"} {"decision_id":"x"}`),
+		[]byte(`{"decision_id":`),
+		[]byte{},
+	}
+	for i, raw := range rawBadBodies {
+		st, body := h.doRaw(http.MethodPost, l04DecisionURL(h, qVal), raw, h.staffHeaders())
+		if st != http.StatusBadRequest {
+			t.Fatalf("raw bad body %d status=%d want 400 body=%s", i, st, string(body))
+		}
+	}
+	if snap := l04TakeSnapshot(t, h, sitA); snap != snapStart {
+		t.Fatalf("invalid inputs caused writes: before=%+v after=%+v", snapStart, snap)
+	}
+
+	// Exactly 2000 runes (multibyte, 6000 bytes) accepted after trimming outer spaces.
+	reason2000 := strings.Repeat("界", 2000)
+	decVal := domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "  " + reason2000 + "\t"}
+	resVal := l04DecideOK(t, h, qVal, decVal, h.staffHeaders())
+	if resVal.Reason != reason2000 || resVal.Decision != "ACCEPTED" || resVal.Replayed || resVal.ActorID != invigilatorID || resVal.Role != "invigilator" {
+		t.Fatalf("2000-rune decision result mismatch: reason len=%d role=%s replayed=%v", len([]rune(resVal.Reason)), resVal.Role, resVal.Replayed)
+	}
+	if resVal.PromotedEpoch != nil || resVal.PromotedSeq != nil {
+		t.Fatalf("non-answer ACCEPT must not promote: %+v", resVal)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT reason FROM review_decisions WHERE decision_id = ?`, decVal.DecisionID); got != reason2000 {
+		t.Fatalf("stored reason not trimmed or wrong runes: runes=%d", len([]rune(got)))
+	}
+
+	// 2. Auth ordering and staff checks.
+	// HTTP auth runs before body decode.
+	stBadAuth, _ := h.doRaw(http.MethodPost, l04DecisionURL(h, qAuth), []byte("{"), l04StaffHeaders(invigilatorID, "bad-secret"))
+	if stBadAuth != http.StatusForbidden {
+		t.Fatalf("bad token + malformed body status=%d want 403", stBadAuth)
+	}
+	stNoAuth, _ := h.doRaw(http.MethodPost, l04DecisionURL(h, qAuth), []byte("{"), nil)
+	if stNoAuth != http.StatusForbidden {
+		t.Fatalf("no token + malformed body status=%d want 403", stNoAuth)
+	}
+	// Domain input validation runs before verifyStaff.
+	if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qAuth,
+		domain.ReviewDecisionInput{DecisionID: "bad-id", Decision: "BAD", Reason: ""},
+		domain.StaffAuth{ID: invigilatorID, Secret: "wrong-secret"}); err == nil || domain.HTTPStatus(err) != http.StatusBadRequest {
+		t.Fatalf("domain invalid input + bad secret err=%v want 400", err)
+	}
+	if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qAuth,
+		domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: strings.Repeat("x", 2001)},
+		domain.StaffAuth{ID: invigilatorID, Secret: "wrong-secret"}); err == nil || domain.HTTPStatus(err) != http.StatusBadRequest {
+		t.Fatalf("domain 2001-rune reason + bad secret err=%v want 400", err)
+	}
+	// Valid input + wrong secret / unknown staff / empty auth -> 403.
+	validAuthIn := domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "auth check"}
+	for _, auth := range []domain.StaffAuth{
+		{ID: invigilatorID, Secret: "wrong-secret"},
+		{ID: "unknown-staff", Secret: invigilatorSecret},
+		{},
+	} {
+		if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qAuth, validAuthIn, auth); err == nil || domain.HTTPStatus(err) != http.StatusForbidden {
+			t.Fatalf("domain auth=%+v err=%v want 403", auth, err)
+		}
+	}
+	// Disallowed role -> 403 on HTTP decision and domain decision.
+	l04DecideErr(t, h, qAuth, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "role check"},
+		l04StaffHeaders(viewerID, viewerSecret), http.StatusForbidden, "FORBIDDEN")
+	if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qAuth, validAuthIn, domain.StaffAuth{ID: viewerID, Secret: viewerSecret}); err == nil || domain.HTTPStatus(err) != http.StatusForbidden {
+		t.Fatalf("domain viewer role err=%v want 403", err)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM review_decisions WHERE quarantine_id = ?`, qAuth); got != 0 {
+		t.Fatalf("qAuth should have 0 decisions after auth failures, got %d", got)
+	}
+
+	// 3. Missing 404 and cross-tenant scope before replay oracle.
+	l04DecideErr(t, h, uuid.NewString(), domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "missing"},
+		h.staffHeaders(), http.StatusNotFound, "NOT_FOUND")
+	otherHdr := l04StaffHeaders(otherStaffID, otherStaffSecret)
+	sharedDecID := uuid.NewString()
+	resOther := l04DecideOK(t, h, qOther, domain.ReviewDecisionInput{DecisionID: sharedDecID, Decision: "REJECTED", Reason: "other tenant choice"}, otherHdr)
+	if resOther.Replayed || resOther.ActorID != otherStaffID {
+		t.Fatalf("unexpected other staff decision: %+v", resOther)
+	}
+	// Default staff (different institution) with exact replay params on qOther -> 403, not replay/mismatch oracle.
+	l04DecideErr(t, h, qOther, domain.ReviewDecisionInput{DecisionID: sharedDecID, Decision: "REJECTED", Reason: "other tenant choice"},
+		h.staffHeaders(), http.StatusForbidden, "FORBIDDEN")
+	if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qOther,
+		domain.ReviewDecisionInput{DecisionID: sharedDecID, Decision: "REJECTED", Reason: "other tenant choice"},
+		domain.StaffAuth{ID: invigilatorID, Secret: invigilatorSecret}); err == nil || domain.HTTPStatus(err) != http.StatusForbidden {
+		t.Fatalf("domain cross-tenant replay err=%v want 403", err)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM review_decisions WHERE quarantine_id = ?`, qOther); got != 1 {
+		t.Fatalf("cross-tenant attempts changed qOther decisions count=%d want 1", got)
+	}
+	// Same decision_id on an in-scope but different quarantine -> 409 global decision_id mismatch.
+	l04DecideErr(t, h, qAuth, domain.ReviewDecisionInput{DecisionID: sharedDecID, Decision: "REJECTED", Reason: "other tenant choice"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+
+	// 4. Closed session check precedes decision_id replay (409 SESSION_CLOSED for replay and fresh, 0 writes).
+	sessClosedDecID := uuid.NewString()
+	l04DecideOK(t, h, qClosed, domain.ReviewDecisionInput{DecisionID: sessClosedDecID, Decision: "REJECTED", Reason: "before close"}, h.staffHeaders())
+	if _, err := h.edgeSrv.Service.DB.ExecContext(ctx, `INSERT INTO session_closures (exam_session_id, confirmed_hashes, closed_at) VALUES (?, '{}', ?)`, sessClosed, contracts.UTCNow()); err != nil {
+		t.Fatalf("insert session closure: %v", err)
+	}
+	snapClosed := l04TakeSnapshot(t, h, sitClosed)
+	qClosedState := l04QuarantineRowState(t, h, qClosed)
+	msgClosedReplay := l04DecideErr(t, h, qClosed, domain.ReviewDecisionInput{DecisionID: sessClosedDecID, Decision: "REJECTED", Reason: "before close"},
+		h.staffHeaders(), http.StatusConflict, "SESSION_CLOSED")
+	if msgClosedReplay != "exam session is closed" {
+		t.Fatalf("closed replay message=%q want 'exam session is closed'", msgClosedReplay)
+	}
+	l04DecideErr(t, h, qClosed, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "after close"},
+		h.staffHeaders(), http.StatusConflict, "SESSION_CLOSED")
+	if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qClosed,
+		domain.ReviewDecisionInput{DecisionID: sessClosedDecID, Decision: "REJECTED", Reason: "before close"},
+		domain.StaffAuth{ID: invigilatorID, Secret: invigilatorSecret}); err == nil || domain.HTTPStatus(err) != http.StatusConflict {
+		t.Fatalf("domain closed replay err=%v want 409", err)
+	}
+	if snap := l04TakeSnapshot(t, h, sitClosed); snap != snapClosed {
+		t.Fatalf("closed session requests caused writes: before=%+v after=%+v", snapClosed, snap)
+	}
+	if got := l04QuarantineRowState(t, h, qClosed); got != qClosedState {
+		t.Fatal("closed session requests mutated quarantine row")
+	}
+
+	// 5. Exact replay (zero writes) and decision_id mismatch variants.
+	inFirst := domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "  confirm reject  "}
+	resFirst := l04DecideOK(t, h, qReplay, inFirst, h.staffHeaders())
+	if resFirst.Replayed || resFirst.Reason != "confirm reject" {
+		t.Fatalf("first decision result unexpected: %+v", resFirst)
+	}
+	snapReplay := l04TakeSnapshot(t, h, sitA)
+	qReplayState := l04QuarantineRowState(t, h, qReplay)
+
+	replayViaHTTP := domain.ReviewDecisionInput{DecisionID: inFirst.DecisionID, Decision: "REJECTED", Reason: "confirm reject"}
+	resRep := l04DecideOK(t, h, qReplay, replayViaHTTP, h.staffHeaders())
+	if !resRep.Replayed || resRep.Reason != "confirm reject" || resRep.CreatedAt != resFirst.CreatedAt || resRep.DecisionID != inFirst.DecisionID {
+		t.Fatalf("HTTP replay result mismatch: %+v", resRep)
+	}
+	resDomRep, err := h.edgeSrv.Service.DecideQuarantine(ctx, qReplay, inFirst, domain.StaffAuth{ID: invigilatorID, Secret: invigilatorSecret})
+	if err != nil || !resDomRep.Replayed || resDomRep.DecisionID != inFirst.DecisionID {
+		t.Fatalf("domain exact replay res=%+v err=%v", resDomRep, err)
+	}
+	if snap := l04TakeSnapshot(t, h, sitA); snap != snapReplay {
+		t.Fatalf("exact replay caused writes/bumps: before=%+v after=%+v", snapReplay, snap)
+	}
+	if got := l04QuarantineRowState(t, h, qReplay); got != qReplayState {
+		t.Fatal("exact replay mutated quarantine row")
+	}
+
+	msgDiffReason := l04DecideErr(t, h, qReplay,
+		domain.ReviewDecisionInput{DecisionID: inFirst.DecisionID, Decision: "REJECTED", Reason: "changed reason"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if msgDiffReason != "decision_id already used with different parameters" {
+		t.Fatalf("decision_id mismatch message=%q", msgDiffReason)
+	}
+	l04DecideErr(t, h, qReplay,
+		domain.ReviewDecisionInput{DecisionID: inFirst.DecisionID, Decision: "ACCEPTED", Reason: "confirm reject"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	// Different actor (operator in same institution) with same decision_id -> 409 mismatch.
+	if _, err := h.edgeSrv.Service.DecideQuarantine(ctx, qReplay,
+		domain.ReviewDecisionInput{DecisionID: inFirst.DecisionID, Decision: "REJECTED", Reason: "confirm reject"},
+		domain.StaffAuth{ID: operatorID, Secret: operatorSecret}); err == nil || domain.HTTPStatus(err) != http.StatusConflict {
+		t.Fatalf("different actor same decision_id err=%v want 409", err)
+	}
+	// Different quarantine_id with same decision_id -> 409 mismatch and target untouched.
+	l04DecideErr(t, h, qAuth, domain.ReviewDecisionInput{DecisionID: inFirst.DecisionID, Decision: "REJECTED", Reason: "confirm reject"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if snap := l04TakeSnapshot(t, h, sitA); snap != snapReplay {
+		t.Fatalf("decision_id mismatch attempts caused writes: before=%+v after=%+v", snapReplay, snap)
+	}
+	if got := l04QuarantineRowState(t, h, qReplay); got != qReplayState {
+		t.Fatal("decision_id mismatch attempts mutated qReplay")
+	}
+
+	// 6. Already-decided: terminal disposition from prior decision, manual terminal disposition, and pre-existing decision row with PENDING disposition.
+	l04DecideErr(t, h, qReplay, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "second decision"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	l04DecideErr(t, h, qTerm, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "override terminal"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qTerm); got != "ACCEPTED" {
+		t.Fatalf("qTerm disposition changed to %s want ACCEPTED", got)
+	}
+	if _, err := h.edgeSrv.Service.DB.ExecContext(ctx, `INSERT INTO review_decisions
+		(decision_id, quarantine_id, sitting_id, exam_session_id, actor_id, role, decision, reason, promoted_epoch, promoted_seq, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'REJECTED', 'preexisting row', NULL, NULL, ?)`,
+		uuid.NewString(), qRowDecided, sitA, sessionID, invigilatorID, "invigilator", contracts.UTCNow()); err != nil {
+		t.Fatalf("insert preexisting decision row: %v", err)
+	}
+	msgAlready := l04DecideErr(t, h, qRowDecided, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "fresh"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if msgAlready != "quarantine item already decided" {
+		t.Fatalf("already decided message=%q want 'quarantine item already decided'", msgAlready)
+	}
+}
+
+func TestL04DecideAcceptPromotesAnswerAndRefreshesReceipt(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	ctx := context.Background()
+
+	sit := uuid.NewString()
+	code := "CODE-L04-ACC-" + uuid.NewString()
+	provisionState(t, h, sit, code, "ACTIVE")
+	c := newCandidate(t, h, sit, "", filepath.Join(h.dir, "l04-acc.json"))
+	c.authenticate(code)
+	op1 := c.typeAnswer(testQuestion(1), "first-answer", true)
+	op2 := c.typeAnswer(testQuestion(2), "second-answer", true)
+	if op1.Seq != 1 || op2.Seq != 2 {
+		t.Fatalf("expected seq 1 and 2, got %d and %d", op1.Seq, op2.Seq)
+	}
+	r1 := c.submit()
+	if r1.Status != "SUBMITTED" || r1.FinalSeq != 2 || r1.Revision != 1 {
+		t.Fatalf("rev1 receipt unexpected: %+v", r1)
+	}
+	subID, subAt := r1.SubmissionID, r1.SubmittedAt
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM submission_revisions WHERE submission_id = ?`, subID); got != 1 {
+		t.Fatalf("initial revision rows=%d want 1", got)
+	}
+
+	op3 := c.typeAnswer(testQuestion(3), "late-third", false)
+	if op3.Seq != 3 {
+		t.Fatalf("late op seq=%d want 3", op3.Seq)
+	}
+	ack, status := c.flush()
+	if status != http.StatusOK || ack.Status != "PARTIAL_CONFLICT" || ack.AckSeq != 2 || ack.HighestCommittedSeq != 2 || len(ack.Conflicts) != 1 {
+		t.Fatalf("late flush ack unexpected: status=%d ack=%+v", status, ack)
+	}
+	cf := ack.Conflicts[0]
+	if cf.Seq != 3 || cf.Reason != "after_deadline" || cf.Epoch != 1 {
+		t.Fatalf("late conflict unexpected: %+v", cf)
+	}
+
+	qid := l02QueryString(t, h.edgeSrv.Service.DB,
+		`SELECT quarantine_id FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW' AND record_type = 'answer_operation'`, sit)
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM quarantine WHERE sitting_id = ?`, sit); got != 1 {
+		t.Fatalf("quarantine count=%d want 1", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sit); got != "AWAITING_REVIEW" {
+		t.Fatalf("post-late submissions status=%s want AWAITING_REVIEW", got)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT final_seq FROM submissions WHERE sitting_id = ?`, sit); got != 2 {
+		t.Fatalf("post-late final_seq=%d want 2", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sit); got != r1.AnswerHash {
+		t.Fatalf("post-late hash changed: %s want %s", got, r1.AnswerHash)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM submission_revisions
+		WHERE submission_id = ? AND revision = 2 AND cause = 'late_arrival' AND actor_id = 'system' AND reason = 'late arrival answer quarantine'
+		AND status = 'AWAITING_REVIEW' AND final_seq = 2 AND answer_hash = ? AND epoch = 1 AND submitted_at = ?`, subID, r1.AnswerHash, subAt); n != 1 {
+		t.Fatalf("rev 2 late_arrival row count=%d want 1", n)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM submission_revisions WHERE submission_id = ?`, subID); got != 2 {
+		t.Fatalf("revision rows after late=%d want 2", got)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'receipt' AND dedup_key = ?`, "receipt:"+subID+":2"); n != 1 {
+		t.Fatalf("rev 2 receipt outbox count=%d want 1", n)
+	}
+
+	// Identical late re-ingest: same quarantine row, 0 new quarantine/outbox/revision/mutation writes.
+	snapBeforeReingest := l04TakeSnapshot(t, h, sit)
+	ack2, st2 := c.flush()
+	if st2 != http.StatusOK || ack2.Status != "PARTIAL_CONFLICT" || len(ack2.Conflicts) != 1 || ack2.Conflicts[0].Seq != 3 {
+		t.Fatalf("re-ingest ack unexpected: status=%d ack=%+v", st2, ack2)
+	}
+	if snap := l04TakeSnapshot(t, h, sit); snap != snapBeforeReingest {
+		t.Fatalf("identical late re-ingest caused writes: before=%+v after=%+v", snapBeforeReingest, snap)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT quarantine_id FROM quarantine WHERE sitting_id = ?`, sit); got != qid {
+		t.Fatalf("re-ingest quarantine_id changed: %s want %s", got, qid)
+	}
+
+	// Pre-decision detail and immutable quarantine fields.
+	stDet, bodyDet := h.do(http.MethodGet, l04DetailURL(h, qid), nil, h.staffHeaders())
+	if stDet != http.StatusOK {
+		t.Fatalf("detail status=%d want 200", stDet)
+	}
+	detBefore := decode[domain.QuarantineDetail](t, bodyDet)
+	if detBefore.Item.Disposition != "PENDING_REVIEW" || len(detBefore.Decisions) != 0 || detBefore.Decisions == nil {
+		t.Fatalf("detail before decision unexpected: %+v", detBefore)
+	}
+	rawPayloadBefore := l04JSON(t, detBefore.Item.RawPayload)
+	var rawKeyBefore, quarantinedAtBefore string
+	if err := h.edgeSrv.Service.DB.QueryRowContext(ctx, `SELECT raw_key, quarantined_at FROM quarantine WHERE quarantine_id = ?`, qid).Scan(&rawKeyBefore, &quarantinedAtBefore); err != nil {
+		t.Fatalf("read raw_key/quarantined_at: %v", err)
+	}
+
+	snapBeforeAccept := l04TakeSnapshot(t, h, sit)
+	inAccept := domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "  verified late answer  "}
+	res := l04DecideOK(t, h, qid, inAccept, h.operatorHeaders())
+	if res.DecisionID != inAccept.DecisionID || res.QuarantineID != qid || res.SittingID != sit || res.ExamSessionID != sessionID {
+		t.Fatalf("decision result identifiers wrong: %+v", res)
+	}
+	if res.ActorID != operatorID || res.Role != "operator" || res.Decision != "ACCEPTED" || res.Reason != "verified late answer" || res.Replayed {
+		t.Fatalf("decision result actor/role/reason wrong: %+v", res)
+	}
+	if res.PromotedEpoch == nil || *res.PromotedEpoch != 1 || res.PromotedSeq == nil || *res.PromotedSeq != 3 {
+		t.Fatalf("promoted epoch/seq wrong: %+v", res)
+	}
+
+	// Promoted answer row and answer outbox.
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM answer_ops WHERE sitting_id = ? AND epoch = 1 AND seq = 3 AND question_id = ? AND value = ? AND client_time = ?`,
+		sit, op3.QuestionID, op3.Value, op3.ClientTime); n != 1 {
+		t.Fatalf("promoted answer_ops row count=%d want 1", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox_index WHERE sitting_id = ? AND item_type = 'answer_operation' AND dedup_key = ?`,
+		sit, sit+"/1/3"); n != 1 {
+		t.Fatalf("promoted answer outbox_index count=%d want 1", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'answer_operation' AND dedup_key = ?`, sit+"/1/3"); n != 1 {
+		t.Fatalf("promoted answer outbox count=%d want 1", n)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT ack_seq FROM sittings WHERE sitting_id = ?`, sit); got != 3 {
+		t.Fatalf("sittings ack_seq=%d want 3", got)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT highest_committed_seq FROM sittings WHERE sitting_id = ?`, sit); got != 3 {
+		t.Fatalf("sittings highest_committed_seq=%d want 3", got)
+	}
+
+	// Quarantine row: disposition/raw_json updated, raw_key/quarantined_at/RawPayload unchanged, old PENDING outbox kept.
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qid); got != "ACCEPTED" {
+		t.Fatalf("quarantine disposition=%s want ACCEPTED", got)
+	}
+	var rawKeyAfter, quarantinedAtAfter, rawJSONAfter string
+	if err := h.edgeSrv.Service.DB.QueryRowContext(ctx, `SELECT raw_key, quarantined_at, raw_json FROM quarantine WHERE quarantine_id = ?`, qid).Scan(&rawKeyAfter, &quarantinedAtAfter, &rawJSONAfter); err != nil {
+		t.Fatalf("read post-decision quarantine: %v", err)
+	}
+	if rawKeyAfter != rawKeyBefore || quarantinedAtAfter != quarantinedAtBefore {
+		t.Fatalf("raw_key or quarantined_at changed")
+	}
+	var storedQ contracts.QuarantineRecord
+	if err := json.Unmarshal([]byte(rawJSONAfter), &storedQ); err != nil {
+		t.Fatalf("unmarshal post-decision raw_json: %v", err)
+	}
+	if storedQ.Disposition != "ACCEPTED" || storedQ.QuarantineID != qid || storedQ.QuarantinedAt != quarantinedAtBefore || l04JSON(t, storedQ.RawPayload) != rawPayloadBefore {
+		t.Fatalf("stored raw_json fields inconsistent: %+v", storedQ)
+	}
+	qDedup := "quarantine:" + qid
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'quarantine_record' AND dedup_key = ?`, qDedup); n != 2 {
+		t.Fatalf("quarantine outbox rows (old PENDING + new ACCEPTED)=%d want 2", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE dedup_key = ? AND instr(payload_json, ?) > 0`, qDedup, `"disposition":"PENDING_REVIEW"`); n != 1 {
+		t.Fatalf("old PENDING quarantine outbox rows=%d want 1", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE dedup_key = ? AND instr(payload_json, ?) > 0`, qDedup, `"disposition":"ACCEPTED"`); n != 1 {
+		t.Fatalf("new ACCEPTED quarantine outbox rows=%d want 1", n)
+	}
+
+	// Decision row columns.
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM review_decisions
+		WHERE decision_id = ? AND quarantine_id = ? AND sitting_id = ? AND exam_session_id = ? AND actor_id = ? AND role = 'operator'
+		AND decision = 'ACCEPTED' AND reason = 'verified late answer' AND promoted_epoch = 1 AND promoted_seq = 3`,
+		inAccept.DecisionID, qid, sit, sessionID, operatorID); n != 1 {
+		t.Fatalf("review_decisions row mismatch count=%d want 1", n)
+	}
+
+	// Receipt rev 3: SUBMITTED final_seq 3 with all 3 hashes, immutable submission_id/epoch/submitted_at, rev 3 row + outbox.
+	wantHash3 := l04CanonicalHash(t, sit, []contracts.AnswerOperation{op1, op2, op3})
+	if wantHash3 == r1.AnswerHash {
+		t.Fatal("hash over 3 ops unexpectedly equals hash over 2 ops")
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sit); got != "SUBMITTED" {
+		t.Fatalf("post-accept status=%s want SUBMITTED", got)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT final_seq FROM submissions WHERE sitting_id = ?`, sit); got != 3 {
+		t.Fatalf("post-accept final_seq=%d want 3", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sit); got != wantHash3 {
+		t.Fatalf("post-accept answer_hash=%s want %s", got, wantHash3)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT submission_id || '|' || epoch || '|' || submitted_at FROM submissions WHERE sitting_id = ?`, sit); got != subID+"|1|"+subAt {
+		t.Fatalf("immutable submission fields changed: %s", got)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM submission_revisions
+		WHERE submission_id = ? AND revision = 3 AND cause = 'review_decision' AND actor_id = ? AND reason = 'verified late answer'
+		AND status = 'SUBMITTED' AND final_seq = 3 AND answer_hash = ? AND epoch = 1 AND submitted_at = ?`,
+		subID, operatorID, wantHash3, subAt); n != 1 {
+		t.Fatalf("rev 3 review_decision row count=%d want 1", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM submission_revisions WHERE submission_id = ?`, subID); n != 3 {
+		t.Fatalf("total submission_revisions=%d want 3", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'receipt' AND dedup_key = ?`, "receipt:"+subID+":3"); n != 1 {
+		t.Fatalf("rev 3 receipt outbox count=%d want 1", n)
+	}
+
+	// Exactly one mutation bump and one staff_audit row, and exact 3 outbox fan-out rows.
+	snapAfterAccept := l04TakeSnapshot(t, h, sit)
+	wantSnap := l04Snapshot{
+		Decisions:   snapBeforeAccept.Decisions + 1,
+		Audit:       snapBeforeAccept.Audit + 1,
+		Outbox:      snapBeforeAccept.Outbox + 3,
+		OutboxIndex: snapBeforeAccept.OutboxIndex + 3,
+		Revisions:   snapBeforeAccept.Revisions + 1,
+		Quarantine:  snapBeforeAccept.Quarantine,
+		AnswerOps:   snapBeforeAccept.AnswerOps + 1,
+		Mutation:    snapBeforeAccept.Mutation + 1,
+	}
+	if snapAfterAccept != wantSnap {
+		t.Fatalf("accept snapshot delta wrong: got %+v want %+v", snapAfterAccept, wantSnap)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM staff_audit
+		WHERE action = 'review_decision' AND target = ? AND actor = ? AND role = 'operator' AND reason = 'verified late answer'`, qid, operatorID); n != 1 {
+		t.Fatalf("staff_audit review_decision row count=%d want 1", n)
+	}
+
+	// Detail after decision shows the single decision.
+	stDet2, bodyDet2 := h.do(http.MethodGet, l04DetailURL(h, qid), nil, h.staffHeaders())
+	if stDet2 != http.StatusOK {
+		t.Fatalf("post-decision detail status=%d want 200", stDet2)
+	}
+	detAfter := decode[domain.QuarantineDetail](t, bodyDet2)
+	if detAfter.Item.Disposition != "ACCEPTED" || len(detAfter.Decisions) != 1 {
+		t.Fatalf("post-decision detail unexpected: %+v", detAfter)
+	}
+	d0 := detAfter.Decisions[0]
+	if d0.DecisionID != inAccept.DecisionID || d0.Replayed || d0.Role != "operator" || d0.PromotedEpoch == nil || *d0.PromotedEpoch != 1 || d0.PromotedSeq == nil || *d0.PromotedSeq != 3 {
+		t.Fatalf("detail decision entry wrong: %+v", d0)
+	}
+
+	// Replay after promotion preserves promoted pointers and writes nothing.
+	replayIn := domain.ReviewDecisionInput{DecisionID: inAccept.DecisionID, Decision: "ACCEPTED", Reason: "verified late answer"}
+	resRep := l04DecideOK(t, h, qid, replayIn, h.operatorHeaders())
+	if !resRep.Replayed || resRep.PromotedEpoch == nil || *resRep.PromotedEpoch != 1 || resRep.PromotedSeq == nil || *resRep.PromotedSeq != 3 || resRep.CreatedAt != res.CreatedAt {
+		t.Fatalf("promoted replay lost pointers or flags: %+v", resRep)
+	}
+	if snap := l04TakeSnapshot(t, h, sit); snap != snapAfterAccept {
+		t.Fatalf("promoted replay caused writes: before=%+v after=%+v", snapAfterAccept, snap)
+	}
+}
+
+func TestL04DecideRejectNonAnswerAndSlotConflict(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	ctx := context.Background()
+
+	// Part A: REJECT last pending answer -> AWAITING_REVIEW flips to SUBMITTED with unchanged hash/final_seq.
+	sitR := uuid.NewString()
+	codeR := "CODE-L04-REJ-" + uuid.NewString()
+	provisionState(t, h, sitR, codeR, "ACTIVE")
+	cR := newCandidate(t, h, sitR, "", filepath.Join(h.dir, "l04-rej.json"))
+	cR.authenticate(codeR)
+	cR.typeAnswer(testQuestion(1), "keep-me", true)
+	rR := cR.submit()
+	if rR.Status != "SUBMITTED" || rR.FinalSeq != 1 {
+		t.Fatalf("sitR rev1 receipt unexpected: %+v", rR)
+	}
+	cR.typeAnswer(testQuestion(2), "reject-me", false)
+	ackR, stR := cR.flush()
+	if stR != http.StatusOK || ackR.Status != "PARTIAL_CONFLICT" {
+		t.Fatalf("sitR late flush unexpected: %d %+v", stR, ackR)
+	}
+	qR := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT quarantine_id FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW'`, sitR)
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sitR); got != "AWAITING_REVIEW" {
+		t.Fatalf("sitR status before reject=%s want AWAITING_REVIEW", got)
+	}
+	snapR0 := l04TakeSnapshot(t, h, sitR)
+	resR := l04DecideOK(t, h, qR, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "reject late answer"}, h.staffHeaders())
+	if resR.PromotedEpoch != nil || resR.PromotedSeq != nil || resR.Decision != "REJECTED" {
+		t.Fatalf("reject result must not promote: %+v", resR)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qR); got != "REJECTED" {
+		t.Fatalf("qR disposition=%s want REJECTED", got)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM answer_ops WHERE sitting_id = ?`, sitR); n != 1 {
+		t.Fatalf("sitR answer_ops count=%d want 1 (no promotion on reject)", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'answer_operation' AND dedup_key = ?`, sitR+"/1/2"); n != 0 {
+		t.Fatalf("rejected answer emitted answer outbox rows=%d want 0", n)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sitR); got != "SUBMITTED" {
+		t.Fatalf("sitR status after reject=%s want SUBMITTED", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sitR); got != rR.AnswerHash {
+		t.Fatalf("sitR hash after reject changed")
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM submission_revisions
+		WHERE submission_id = ? AND revision = 3 AND cause = 'review_decision' AND status = 'SUBMITTED' AND final_seq = 1 AND answer_hash = ? AND submitted_at = ?`,
+		rR.SubmissionID, rR.AnswerHash, rR.SubmittedAt); n != 1 {
+		t.Fatalf("sitR rev 3 row count=%d want 1", n)
+	}
+	snapR1 := l04TakeSnapshot(t, h, sitR)
+	if snapR1.Mutation != snapR0.Mutation+1 || snapR1.AnswerOps != snapR0.AnswerOps || snapR1.Revisions != snapR0.Revisions+1 || snapR1.Outbox != snapR0.Outbox+2 {
+		t.Fatalf("sitR reject snapshot delta wrong: before=%+v after=%+v", snapR0, snapR1)
+	}
+
+	// Part B: two pending answers; rejecting one leaves AWAITING_REVIEW with 0 new revisions (+1 mutation); accepting the other promotes it.
+	sitTwo := uuid.NewString()
+	codeTwo := "CODE-L04-TWO-" + uuid.NewString()
+	provisionState(t, h, sitTwo, codeTwo, "ACTIVE")
+	cTwo := newCandidate(t, h, sitTwo, "", filepath.Join(h.dir, "l04-two.json"))
+	cTwo.authenticate(codeTwo)
+	op1Two := cTwo.typeAnswer(testQuestion(1), "base-one", true)
+	rTwo := cTwo.submit()
+	if rTwo.Status != "SUBMITTED" || rTwo.FinalSeq != 1 {
+		t.Fatalf("sitTwo rev1 receipt unexpected: %+v", rTwo)
+	}
+	cTwo.typeAnswer(testQuestion(2), "late-two", false)
+	opLate3 := cTwo.typeAnswer(testQuestion(3), "late-three", false)
+	ackTwo, stTwo := cTwo.flush()
+	if stTwo != http.StatusOK || ackTwo.Status != "PARTIAL_CONFLICT" || len(ackTwo.Conflicts) != 2 || ackTwo.AckSeq != 1 {
+		t.Fatalf("sitTwo double late flush unexpected: status=%d ack=%+v", stTwo, ackTwo)
+	}
+	bySeq := l04PendingBySeq(t, h, sitTwo)
+	if len(bySeq) != 2 || bySeq[2] == "" || bySeq[3] == "" {
+		t.Fatalf("expected pending quarantine for seq 2 and 3, got %v", bySeq)
+	}
+	qSeq2, qSeq3 := bySeq[2], bySeq[3]
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sitTwo); got != "AWAITING_REVIEW" {
+		t.Fatalf("sitTwo status=%s want AWAITING_REVIEW", got)
+	}
+
+	snapB0 := l04TakeSnapshot(t, h, sitTwo)
+	resB1 := l04DecideOK(t, h, qSeq2, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "REJECTED", Reason: "drop seq 2"}, h.staffHeaders())
+	if resB1.PromotedEpoch != nil || resB1.PromotedSeq != nil {
+		t.Fatalf("reject seq2 promoted something: %+v", resB1)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sitTwo); got != "AWAITING_REVIEW" {
+		t.Fatalf("sitTwo after partial reject status=%s want AWAITING_REVIEW", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sitTwo); got != rTwo.AnswerHash {
+		t.Fatal("sitTwo hash changed after partial reject")
+	}
+	snapB1 := l04TakeSnapshot(t, h, sitTwo)
+	if snapB1 != (l04Snapshot{
+		Decisions:   snapB0.Decisions + 1,
+		Audit:       snapB0.Audit + 1,
+		Outbox:      snapB0.Outbox + 1,
+		OutboxIndex: snapB0.OutboxIndex + 1,
+		Revisions:   snapB0.Revisions,
+		Quarantine:  snapB0.Quarantine,
+		AnswerOps:   snapB0.AnswerOps,
+		Mutation:    snapB0.Mutation + 1,
+	}) {
+		t.Fatalf("partial reject snapshot delta wrong: before=%+v after=%+v", snapB0, snapB1)
+	}
+
+	resB2 := l04DecideOK(t, h, qSeq3, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "keep seq 3"}, h.staffHeaders())
+	if resB2.PromotedEpoch == nil || *resB2.PromotedEpoch != 1 || resB2.PromotedSeq == nil || *resB2.PromotedSeq != 3 {
+		t.Fatalf("accept seq3 did not promote seq 3: %+v", resB2)
+	}
+	wantHashTwo := l04CanonicalHash(t, sitTwo, []contracts.AnswerOperation{op1Two, opLate3})
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sitTwo); got != "SUBMITTED" {
+		t.Fatalf("sitTwo final status=%s want SUBMITTED", got)
+	}
+	// final_seq is consecutive ack from 1: seq 2 rejected so seq 3 alone leaves final_seq at 1.
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT final_seq FROM submissions WHERE sitting_id = ?`, sitTwo); got != 1 {
+		t.Fatalf("sitTwo final_seq=%d want 1 (consecutive gap at 2)", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sitTwo); got != wantHashTwo {
+		t.Fatalf("sitTwo final hash=%s want %s", got, wantHashTwo)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT ack_seq FROM sittings WHERE sitting_id = ?`, sitTwo); got != 1 {
+		t.Fatalf("sitTwo sittings ack_seq=%d want 1", got)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT highest_committed_seq FROM sittings WHERE sitting_id = ?`, sitTwo); got != 3 {
+		t.Fatalf("sitTwo highest_committed_seq=%d want 3", got)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'answer_operation' AND dedup_key = ?`, sitTwo+"/1/2"); n != 0 {
+		t.Fatalf("rejected seq2 emitted answer outbox rows=%d want 0", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'answer_operation' AND dedup_key = ?`, sitTwo+"/1/3"); n != 1 {
+		t.Fatalf("accepted seq3 answer outbox rows=%d want 1", n)
+	}
+
+	// Part C: ACCEPT event_envelope and transfer quarantine -> disposition only, no domain rows/item outbox, receipt unchanged, +1 mutation each.
+	sitC := uuid.NewString()
+	codeC := "CODE-L04-NONANS-" + uuid.NewString()
+	provisionState(t, h, sitC, codeC, "ACTIVE")
+	cC := newCandidate(t, h, sitC, "", filepath.Join(h.dir, "l04-nonans.json"))
+	cC.authenticate(codeC)
+	cC.typeAnswer(testQuestion(1), "ans-c", true)
+	rC := cC.submit()
+
+	evRaw := []byte(`{"event_id":"` + uuid.NewString() + `","sitting_id":"` + sitC + `","schema_version":2,"future_field":"kept verbatim"}`)
+	evAck, err := h.edgeSrv.Service.IngestEvents(ctx, domain.EventBatchRequest{
+		BatchID: uuid.NewString(), SittingID: sitC, ClientToken: cC.clientToken, Events: []json.RawMessage{json.RawMessage(evRaw)},
+	}, cC.clientToken)
+	if err != nil || len(evAck.Conflicts) != 1 || evAck.Conflicts[0].Reason != "unknown_schema_version" {
+		t.Fatalf("IngestEvents unknown_schema_version ack=%+v err=%v", evAck, err)
+	}
+	qEv := l02QueryString(t, h.edgeSrv.Service.DB,
+		`SELECT quarantine_id FROM quarantine WHERE sitting_id = ? AND record_type = 'event_envelope' AND disposition = 'PENDING_REVIEW'`, sitC)
+
+	snapC0 := l04TakeSnapshot(t, h, sitC)
+	eventsBefore := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM events WHERE sitting_id = ?`, sitC)
+	evOutboxBefore := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'event_envelope'`)
+	resCEv := l04DecideOK(t, h, qEv, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "keep event envelope"}, h.staffHeaders())
+	if resCEv.PromotedEpoch != nil || resCEv.PromotedSeq != nil {
+		t.Fatalf("event ACCEPT must not set promoted pointers: %+v", resCEv)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qEv); got != "ACCEPTED" {
+		t.Fatalf("qEv disposition=%s want ACCEPTED", got)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM events WHERE sitting_id = ?`, sitC); got != eventsBefore {
+		t.Fatalf("event ACCEPT inserted into events table: %d want %d", got, eventsBefore)
+	}
+	if got := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE item_type = 'event_envelope'`); got != evOutboxBefore {
+		t.Fatalf("event ACCEPT emitted event outbox rows: %d want %d", got, evOutboxBefore)
+	}
+	snapC1 := l04TakeSnapshot(t, h, sitC)
+	if snapC1.Revisions != snapC0.Revisions || snapC1.Mutation != snapC0.Mutation+1 || snapC1.Outbox != snapC0.Outbox+1 || snapC1.Decisions != snapC0.Decisions+1 {
+		t.Fatalf("event ACCEPT snapshot delta wrong: before=%+v after=%+v", snapC0, snapC1)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sitC); got != "SUBMITTED" || rC.Status != "SUBMITTED" {
+		t.Fatalf("sitC receipt status changed unexpectedly: %s", got)
+	}
+
+	qTr := l04InsertQuarantine(t, h, sitC, "content_conflict", "transfer",
+		"PENDING_REVIEW", map[string]any{"transfer_id": uuid.NewString(), "sitting_id": sitC, "new_epoch": 2}, "2026-12-30T04:00:00Z")
+	snapCT0 := l04TakeSnapshot(t, h, sitC)
+	resCTr := l04DecideOK(t, h, qTr, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "review transfer record"}, h.operatorHeaders())
+	if resCTr.PromotedEpoch != nil || resCTr.PromotedSeq != nil {
+		t.Fatalf("transfer ACCEPT must not set promoted pointers: %+v", resCTr)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qTr); got != "ACCEPTED" {
+		t.Fatalf("qTr disposition=%s want ACCEPTED", got)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM transfers WHERE sitting_id = ?`, sitC); n != 0 {
+		t.Fatalf("transfer quarantine ACCEPT created transfers rows=%d want 0", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE dedup_key = ?`, "quarantine:"+qTr); n != 1 {
+		t.Fatalf("transfer quarantine decision outbox rows=%d want 1", n)
+	}
+	snapCT1 := l04TakeSnapshot(t, h, sitC)
+	if snapCT1.Revisions != snapCT0.Revisions || snapCT1.Mutation != snapCT0.Mutation+1 || snapCT1.Outbox != snapCT0.Outbox+1 {
+		t.Fatalf("transfer ACCEPT snapshot delta wrong: before=%+v after=%+v", snapCT0, snapCT1)
+	}
+
+	// Part D: occupied answer slot ACCEPT -> 409 exact message and full rollback.
+	sitOcc := uuid.NewString()
+	codeOcc := "CODE-L04-OCC-" + uuid.NewString()
+	provisionState(t, h, sitOcc, codeOcc, "ACTIVE")
+	cOcc := newCandidate(t, h, sitOcc, "", filepath.Join(h.dir, "l04-occ.json"))
+	cOcc.authenticate(codeOcc)
+	opOcc1 := cOcc.typeAnswer(testQuestion(1), "orig-value", true)
+	conflictOp := contracts.AnswerOperation{
+		SittingID: sitOcc, Epoch: 1, Seq: 1, QuestionID: opOcc1.QuestionID, Value: "conflicting-value", ClientTime: contracts.UTCNow(),
+	}
+	ackOcc, err := h.edgeSrv.Service.IngestAnswers(ctx, contracts.AnswerBatch{
+		BatchID: uuid.NewString(), SittingID: sitOcc, Epoch: 1, ClientToken: cOcc.clientToken, Operations: []contracts.AnswerOperation{conflictOp},
+	}, cOcc.clientToken)
+	if err != nil || ackOcc.Status != "PARTIAL_CONFLICT" || len(ackOcc.Conflicts) != 1 || ackOcc.Conflicts[0].Reason != "content_conflict" {
+		t.Fatalf("occupied conflict ingest ack=%+v err=%v", ackOcc, err)
+	}
+	qOcc := l02QueryString(t, h.edgeSrv.Service.DB,
+		`SELECT quarantine_id FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW' AND record_type = 'answer_operation'`, sitOcc)
+	snapOcc := l04TakeSnapshot(t, h, sitOcc)
+	qOccState := l04QuarantineRowState(t, h, qOcc)
+
+	msgOcc := l04DecideErr(t, h, qOcc, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "try overwrite"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if msgOcc != "content conflict: answer slot already committed" {
+		t.Fatalf("occupied slot message=%q want 'content conflict: answer slot already committed'", msgOcc)
+	}
+	_, errDomOcc := h.edgeSrv.Service.DecideQuarantine(ctx, qOcc,
+		domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "try overwrite domain"},
+		domain.StaffAuth{ID: invigilatorID, Secret: invigilatorSecret})
+	if errDomOcc == nil || errDomOcc.Error() != "CONFLICT: content conflict: answer slot already committed" || domain.HTTPStatus(errDomOcc) != http.StatusConflict {
+		t.Fatalf("domain occupied slot err=%v", errDomOcc)
+	}
+	if snap := l04TakeSnapshot(t, h, sitOcc); snap != snapOcc {
+		t.Fatalf("occupied slot conflict was not rolled back: before=%+v after=%+v", snapOcc, snap)
+	}
+	if got := l04QuarantineRowState(t, h, qOcc); got != qOccState {
+		t.Fatal("occupied slot conflict mutated quarantine row")
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT value FROM answer_ops WHERE sitting_id = ? AND epoch = 1 AND seq = 1`, sitOcc); got != "orig-value" {
+		t.Fatalf("occupied slot original answer overwritten: %s", got)
+	}
+
+	// Part E: raw_payload sitting_id mismatch -> 409 rollback.
+	sitM := uuid.NewString()
+	provisionState(t, h, sitM, "CODE-L04-MIS-"+uuid.NewString(), "ACTIVE")
+	rawWrongSit := l04AnswerRaw(uuid.NewString(), 1, 9, "wrong-sitting")
+	qWrongSit := l04InsertQuarantine(t, h, sitM, "after_deadline", "answer_operation", "PENDING_REVIEW", rawWrongSit, "2026-12-30T04:10:00Z")
+	snapWS := l04TakeSnapshot(t, h, sitM)
+	qWSState := l04QuarantineRowState(t, h, qWrongSit)
+	msgWS := l04DecideErr(t, h, qWrongSit, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "mismatched sitting"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if msgWS != "invalid quarantined answer payload" {
+		t.Fatalf("wrong sitting message=%q want 'invalid quarantined answer payload'", msgWS)
+	}
+	if snap := l04TakeSnapshot(t, h, sitM); snap != snapWS || l04QuarantineRowState(t, h, qWrongSit) != qWSState {
+		t.Fatal("mismatched sitting_id ACCEPT was not rolled back cleanly")
+	}
+
+	// Part F: malformed raw_payload (seq as string) -> unmarshal 409 rollback.
+	rawStrSeq := l04AnswerRaw(sitM, 1, 10, "bad-seq")
+	rawStrSeq["seq"] = "ten"
+	qStrSeq := l04InsertQuarantine(t, h, sitM, "content_conflict", "answer_operation", "PENDING_REVIEW", rawStrSeq, "2026-12-30T04:11:00Z")
+	snapSS := l04TakeSnapshot(t, h, sitM)
+	qSSState := l04QuarantineRowState(t, h, qStrSeq)
+	msgSS := l04DecideErr(t, h, qStrSeq, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "malformed seq"},
+		h.staffHeaders(), http.StatusConflict, "CONFLICT")
+	if msgSS != "invalid quarantined answer payload" {
+		t.Fatalf("string seq message=%q want 'invalid quarantined answer payload'", msgSS)
+	}
+	_, errDomSS := h.edgeSrv.Service.DecideQuarantine(ctx, qStrSeq,
+		domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "malformed seq domain"},
+		domain.StaffAuth{ID: operatorID, Secret: operatorSecret})
+	if errDomSS == nil || domain.HTTPStatus(errDomSS) != http.StatusConflict {
+		t.Fatalf("domain string seq err=%v want 409", errDomSS)
+	}
+	if snap := l04TakeSnapshot(t, h, sitM); snap != snapSS || l04QuarantineRowState(t, h, qStrSeq) != qSSState {
+		t.Fatal("string seq ACCEPT was not rolled back cleanly")
+	}
+}
+
+func TestL04CentralQuarantineDispositionLatticeAndAnswerHashUnion(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	ctx := context.Background()
+
+	sitQ := uuid.NewString()
+	mkQ := func(qid, reason, rtype, disp, rawVal string) contracts.QuarantineRecord {
+		return contracts.QuarantineRecord{
+			QuarantineID:  qid,
+			SittingID:     sitQ,
+			Reason:        reason,
+			RecordType:    rtype,
+			RawPayload:    map[string]any{"sitting_id": sitQ, "seq": 7, "value": rawVal},
+			QuarantinedAt: "2026-12-30T05:00:00Z",
+			Disposition:   disp,
+		}
+	}
+	sendQ := func(q contracts.QuarantineRecord) (contracts.SyncAck, string) {
+		ob := uuid.NewString()
+		ack := l04CentralApply(t, h, l04CentralQuarantineBatch(t, q, ob))
+		return ack, ob
+	}
+	centralQState := func(qid string) string {
+		return l02QueryString(t, h.centralStore, `SELECT disposition || '|' || raw_json FROM quarantine WHERE quarantine_id = ?`, qid)
+	}
+	dispositionOf := func(qid string) string {
+		return l02QueryString(t, h.centralStore, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qid)
+	}
+
+	// Lattice A: PENDING -> identical no-op -> ACCEPTED -> stale PENDING no-op -> REJECTED conflict.
+	qid1 := uuid.NewString()
+	ack, ob := sendQ(mkQ(qid1, "after_deadline", "answer_operation", "PENDING_REVIEW", "v1"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid1); got != "PENDING_REVIEW" {
+		t.Fatalf("qid1 initial disposition=%s want PENDING_REVIEW", got)
+	}
+	ack, ob = sendQ(mkQ(qid1, "after_deadline", "answer_operation", "PENDING_REVIEW", "v1"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid1); got != "PENDING_REVIEW" {
+		t.Fatalf("qid1 identical no-op changed disposition=%s", got)
+	}
+
+	ack, ob = sendQ(mkQ(qid1, "after_deadline", "answer_operation", "ACCEPTED", "v1"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid1); got != "ACCEPTED" {
+		t.Fatalf("qid1 PENDING->ACCEPTED disposition=%s want ACCEPTED", got)
+	}
+	var storedCentralQ contracts.QuarantineRecord
+	if err := json.Unmarshal([]byte(l02QueryString(t, h.centralStore, `SELECT raw_json FROM quarantine WHERE quarantine_id = ?`, qid1)), &storedCentralQ); err != nil {
+		t.Fatalf("unmarshal central raw_json: %v", err)
+	}
+	if storedCentralQ.Disposition != "ACCEPTED" {
+		t.Fatalf("central raw_json disposition not updated: %+v", storedCentralQ)
+	}
+
+	// Stale PENDING after ACCEPTED is an accepted no-op, not a regression and not a conflict.
+	ack, ob = sendQ(mkQ(qid1, "after_deadline", "answer_operation", "PENDING_REVIEW", "v1"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid1); got != "ACCEPTED" {
+		t.Fatalf("stale PENDING regressed ACCEPTED to %s", got)
+	}
+
+	stateBeforeConflict := centralQState(qid1)
+	ack, ob = sendQ(mkQ(qid1, "after_deadline", "answer_operation", "REJECTED", "v1"))
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid1)
+	if got := dispositionOf(qid1); got != "ACCEPTED" || centralQState(qid1) != stateBeforeConflict {
+		t.Fatal("ACCEPTED->REJECTED conflict modified central row")
+	}
+
+	// Identity mismatch conflicts even with identical disposition or stale-allowed direction.
+	rawMismatch := mkQ(qid1, "after_deadline", "answer_operation", "ACCEPTED", "tampered-value")
+	ack, ob = sendQ(rawMismatch)
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid1)
+
+	reasonMismatch := mkQ(qid1, "content_conflict", "answer_operation", "ACCEPTED", "v1")
+	ack, ob = sendQ(reasonMismatch)
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid1)
+
+	typeMismatch := mkQ(qid1, "after_deadline", "event_envelope", "ACCEPTED", "v1")
+	ack, ob = sendQ(typeMismatch)
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid1)
+
+	sitMismatchQ := mkQ(qid1, "after_deadline", "answer_operation", "ACCEPTED", "v1")
+	sitMismatchQ.SittingID = uuid.NewString()
+	ack, ob = sendQ(sitMismatchQ)
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid1)
+
+	if got := dispositionOf(qid1); got != "ACCEPTED" || centralQState(qid1) != stateBeforeConflict {
+		t.Fatal("identity mismatch conflict modified target central row")
+	}
+	// Central conflict side-effect rows use record_type of the item (quarantine_record) and reason content_conflict.
+	if n := scalarInt(t, ctx, h.centralStore, `SELECT COUNT(*) FROM quarantine WHERE reason = 'content_conflict' AND record_type = 'quarantine_record'`); n < 5 {
+		t.Fatalf("central conflict quarantine side-effect rows=%d want >=5", n)
+	}
+
+	// Lattice B: PENDING -> REJECTED -> stale PENDING no-op -> ACCEPTED conflict; raw_payload change on PENDING conflicts.
+	qid2 := uuid.NewString()
+	ack, ob = sendQ(mkQ(qid2, "after_deadline", "answer_operation", "PENDING_REVIEW", "p2"))
+	l04AssertItemAccepted(t, ack, ob)
+	ack, ob = sendQ(mkQ(qid2, "after_deadline", "answer_operation", "REJECTED", "p2"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid2); got != "REJECTED" {
+		t.Fatalf("qid2 disposition=%s want REJECTED", got)
+	}
+	ack, ob = sendQ(mkQ(qid2, "after_deadline", "answer_operation", "PENDING_REVIEW", "p2"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid2); got != "REJECTED" {
+		t.Fatalf("qid2 stale PENDING regressed to %s", got)
+	}
+	ack, ob = sendQ(mkQ(qid2, "after_deadline", "answer_operation", "ACCEPTED", "p2"))
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid2)
+	if got := dispositionOf(qid2); got != "REJECTED" {
+		t.Fatalf("qid2 REJECTED->ACCEPTED conflict changed disposition=%s", got)
+	}
+
+	qid3 := uuid.NewString()
+	ack, ob = sendQ(mkQ(qid3, "after_deadline", "answer_operation", "PENDING_REVIEW", "orig-p3"))
+	l04AssertItemAccepted(t, ack, ob)
+	ack, ob = sendQ(mkQ(qid3, "after_deadline", "answer_operation", "PENDING_REVIEW", "changed-p3"))
+	l04AssertItemConflict(t, ack, ob, "content_conflict", "quarantine:"+qid3)
+	if got := dispositionOf(qid3); got != "PENDING_REVIEW" {
+		t.Fatalf("qid3 changed by conflicting PENDING item: %s", got)
+	}
+
+	// New rows with terminal dispositions insert directly as terminal.
+	qid4, qid5 := uuid.NewString(), uuid.NewString()
+	ack, ob = sendQ(mkQ(qid4, "after_deadline", "answer_operation", "REJECTED", "direct-rej"))
+	l04AssertItemAccepted(t, ack, ob)
+	ack, ob = sendQ(mkQ(qid5, "after_deadline", "answer_operation", "ACCEPTED", "direct-acc"))
+	l04AssertItemAccepted(t, ack, ob)
+	if got := dispositionOf(qid4); got != "REJECTED" {
+		t.Fatalf("direct REJECTED insert disposition=%s", got)
+	}
+	if got := dispositionOf(qid5); got != "ACCEPTED" {
+		t.Fatalf("direct ACCEPTED insert disposition=%s", got)
+	}
+
+	// computeAnswerHashes SQL UNION: answer_ops-only sittings, receipt-only sittings, and both, plus persistence on later receipt-only batch.
+	sitOpsOnly := uuid.NewString()
+	sitSubOnly := uuid.NewString()
+	sitBoth := uuid.NewString()
+	sitReceiptLater := uuid.NewString()
+
+	ctNow := contracts.UTCNow()
+	opA1 := contracts.AnswerOperation{SittingID: sitOpsOnly, Epoch: 1, Seq: 1, QuestionID: testQuestion(1), Value: "u-a1", ClientTime: ctNow}
+	opA2 := contracts.AnswerOperation{SittingID: sitOpsOnly, Epoch: 1, Seq: 2, QuestionID: testQuestion(2), Value: "u-a2", ClientTime: ctNow}
+	opB1 := contracts.AnswerOperation{SittingID: sitBoth, Epoch: 1, Seq: 1, QuestionID: testQuestion(3), Value: "u-b1", ClientTime: ctNow}
+
+	batchU1 := contracts.SyncBatch{
+		SyncID:        uuid.NewString(),
+		EdgeDeviceID:  "edge-l04-union",
+		ExamSessionID: sessionID,
+		SentAt:        ctNow,
+		Items: []contracts.SyncItem{
+			l04CentralAnswerItem(t, opA1),
+			l04CentralAnswerItem(t, opA2),
+			l04CentralAnswerItem(t, opB1),
+			l04CentralReceiptItem(uuid.NewString(), sitSubOnly, "SUBMITTED", strings.Repeat("c", 64), 0),
+			l04CentralReceiptItem(uuid.NewString(), sitBoth, "SUBMITTED", strings.Repeat("e", 64), 1),
+		},
+	}
+	ackU1 := l04CentralApply(t, h, batchU1)
+	if len(ackU1.AcceptedOutboxIDs) != 5 || len(ackU1.Conflicts) != 0 {
+		t.Fatalf("U1 batch accepted=%d conflicts=%+v want 5 accepted 0 conflicts", len(ackU1.AcceptedOutboxIDs), ackU1.Conflicts)
+	}
+	wantHashOpsOnly := l04CanonicalHash(t, sitOpsOnly, []contracts.AnswerOperation{opA1, opA2})
+	wantHashBoth := l04CanonicalHash(t, sitBoth, []contracts.AnswerOperation{opB1})
+	wantHashSubOnly := l04CanonicalHash(t, sitSubOnly, nil)
+	if got := ackU1.AnswerHashes[sitOpsOnly]; got != wantHashOpsOnly {
+		t.Fatalf("U1 answer_hashes missing/wrong for answer_ops-only sitting: got %q want %q (all=%v)", got, wantHashOpsOnly, ackU1.AnswerHashes)
+	}
+	if got := ackU1.AnswerHashes[sitBoth]; got != wantHashBoth || got == strings.Repeat("e", 64) {
+		t.Fatalf("U1 answer_hashes for both sitting=%q want computed %q (not receipt's stored hash)", got, wantHashBoth)
+	}
+	if got := ackU1.AnswerHashes[sitSubOnly]; got != wantHashSubOnly || len(got) != 64 {
+		t.Fatalf("U1 answer_hashes for receipt-only sitting=%q want %q", got, wantHashSubOnly)
+	}
+
+	// Later batch carries ONLY a receipt for an unrelated sitting: answer_ops-only sitting hash must still be computed and present.
+	batchU2 := contracts.SyncBatch{
+		SyncID:        uuid.NewString(),
+		EdgeDeviceID:  "edge-l04-union",
+		ExamSessionID: sessionID,
+		SentAt:        contracts.UTCNow(),
+		Items: []contracts.SyncItem{
+			l04CentralReceiptItem(uuid.NewString(), sitReceiptLater, "SUBMITTED", strings.Repeat("f", 64), 3),
+		},
+	}
+	ackU2 := l04CentralApply(t, h, batchU2)
+	if len(ackU2.AcceptedOutboxIDs) != 1 || len(ackU2.Conflicts) != 0 {
+		t.Fatalf("U2 receipt-only batch unexpected ack: %+v", ackU2)
+	}
+	if got := ackU2.AnswerHashes[sitOpsOnly]; got != wantHashOpsOnly {
+		t.Fatalf("receipt-only batch dropped answer_ops-only sitting hash: got %q want %q", got, wantHashOpsOnly)
+	}
+	if got := ackU2.AnswerHashes[sitBoth]; got != wantHashBoth {
+		t.Fatalf("receipt-only batch changed both-sitting hash: got %q want %q", got, wantHashBoth)
+	}
+	if got := ackU2.AnswerHashes[sitReceiptLater]; got != l04CanonicalHash(t, sitReceiptLater, nil) {
+		t.Fatalf("receipt-only batch missing new receipt-only sitting hash: got %q", got)
+	}
+}
+
+func TestL04EdgeToCentralEndToEndReviewAndLateArrival(t *testing.T) {
+	h := newHarness(t, sebConfigKey)
+	ctx := context.Background()
+
+	sit := uuid.NewString()
+	code := "CODE-L04-E2E-" + uuid.NewString()
+	provisionState(t, h, sit, code, "ACTIVE")
+	c := newCandidate(t, h, sit, "", filepath.Join(h.dir, "l04-e2e.json"))
+	c.authenticate(code)
+	op1 := c.typeAnswer(testQuestion(1), "e2e-one", true)
+	op2 := c.typeAnswer(testQuestion(2), "e2e-two", true)
+	r1 := c.submit()
+	if r1.Status != "SUBMITTED" || r1.FinalSeq != 2 {
+		t.Fatalf("e2e rev1 receipt unexpected: %+v", r1)
+	}
+
+	// Sync initial committed answers and rev1 receipt to central first.
+	l04DrainEdge(t, h)
+	if got := l02QueryString(t, h.centralStore, `SELECT status FROM submissions WHERE sitting_id = ?`, sit); got != "SUBMITTED" {
+		t.Fatalf("central initial status=%s want SUBMITTED", got)
+	}
+	if got := l02QueryString(t, h.centralStore, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sit); got != r1.AnswerHash {
+		t.Fatalf("central initial hash=%s want %s", got, r1.AnswerHash)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM central_hashes WHERE sitting_id = ?`, sit); got != r1.AnswerHash {
+		t.Fatalf("edge central_hashes after initial drain=%s want %s", got, r1.AnswerHash)
+	}
+
+	// Late answer after submit -> edge quarantine + AWAITING_REVIEW receipt rev2, then sync to central.
+	op3 := c.typeAnswer(testQuestion(3), "e2e-late-three", false)
+	ack, stAck := c.flush()
+	if stAck != http.StatusOK || ack.Status != "PARTIAL_CONFLICT" || len(ack.Conflicts) != 1 || ack.Conflicts[0].Seq != 3 || ack.Conflicts[0].Reason != "after_deadline" {
+		t.Fatalf("e2e late flush unexpected: status=%d ack=%+v", stAck, ack)
+	}
+	qid := l02QueryString(t, h.edgeSrv.Service.DB,
+		`SELECT quarantine_id FROM quarantine WHERE sitting_id = ? AND disposition = 'PENDING_REVIEW' AND record_type = 'answer_operation'`, sit)
+	l04DrainEdge(t, h)
+	if got := l02QueryString(t, h.centralStore, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qid); got != "PENDING_REVIEW" {
+		t.Fatalf("central quarantine disposition before decision=%s want PENDING_REVIEW", got)
+	}
+	if got := l02QueryString(t, h.centralStore, `SELECT status FROM submissions WHERE sitting_id = ?`, sit); got != "AWAITING_REVIEW" {
+		t.Fatalf("central status before decision=%s want AWAITING_REVIEW", got)
+	}
+	if n := scalarInt(t, ctx, h.centralStore, `SELECT COUNT(*) FROM submission_revisions WHERE submission_id = ? AND revision = 2 AND status = 'AWAITING_REVIEW'`, r1.SubmissionID); n != 1 {
+		t.Fatalf("central rev 2 row count=%d want 1", n)
+	}
+
+	// Staff ACCEPT on edge promotes seq 3 and refreshes edge receipt to rev3 SUBMITTED.
+	res := l04DecideOK(t, h, qid, domain.ReviewDecisionInput{DecisionID: uuid.NewString(), Decision: "ACCEPTED", Reason: "verified late e2e answer"}, h.staffHeaders())
+	if res.PromotedEpoch == nil || *res.PromotedEpoch != 1 || res.PromotedSeq == nil || *res.PromotedSeq != 3 {
+		t.Fatalf("e2e promotion pointers wrong: %+v", res)
+	}
+	wantHash3 := l04CanonicalHash(t, sit, []contracts.AnswerOperation{op1, op2, op3})
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT status FROM submissions WHERE sitting_id = ?`, sit); got != "SUBMITTED" {
+		t.Fatalf("edge post-decision status=%s want SUBMITTED", got)
+	}
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM submissions WHERE sitting_id = ?`, sit); got != wantHash3 {
+		t.Fatalf("edge post-decision hash=%s want %s", got, wantHash3)
+	}
+
+	// Inject an additional undelivered stale PENDING copy of the quarantine_record into edge outbox so a
+	// stale PENDING item travels alongside (and regardless of ordering with) the ACCEPTED copy.
+	// Reuse the exact stored RawPayload/identity so central raw_key identity matches byte-for-byte.
+	var storedQRaw string
+	if err := h.edgeSrv.Service.DB.QueryRowContext(ctx, `SELECT raw_json FROM quarantine WHERE quarantine_id = ?`, qid).Scan(&storedQRaw); err != nil {
+		t.Fatalf("read stored quarantine raw_json: %v", err)
+	}
+	var staleQ contracts.QuarantineRecord
+	if err := json.Unmarshal([]byte(storedQRaw), &staleQ); err != nil {
+		t.Fatalf("unmarshal stored quarantine: %v", err)
+	}
+	staleQ.Disposition = "PENDING_REVIEW"
+	staleJSON := l04JSON(t, staleQ)
+	if _, err := h.edgeSrv.Service.DB.ExecContext(ctx, `INSERT INTO outbox
+		(outbox_id, exam_session_id, item_type, dedup_key, payload_json, created_at)
+		VALUES (?, ?, 'quarantine_record', ?, ?, ?)`,
+		uuid.NewString(), sessionID, "quarantine:"+qid, staleJSON, contracts.UTCNow()); err != nil {
+		t.Fatalf("insert stale PENDING outbox copy: %v", err)
+	}
+
+	l04DrainEdge(t, h)
+
+	// Central monotonic lattice converged to ACCEPTED despite stale PENDING in flight.
+	if got := l02QueryString(t, h.centralStore, `SELECT disposition FROM quarantine WHERE quarantine_id = ?`, qid); got != "ACCEPTED" {
+		t.Fatalf("central quarantine disposition after sync=%s want ACCEPTED", got)
+	}
+	// Promoted answer_ops row exists on central (seq 3 promoted, seq 1 and 2 intact).
+	if n := scalarInt(t, ctx, h.centralStore, `SELECT COUNT(*) FROM answer_ops WHERE sitting_id = ?`, sit); n != 3 {
+		t.Fatalf("central answer_ops count=%d want 3", n)
+	}
+	if got := l02QueryString(t, h.centralStore, `SELECT value FROM answer_ops WHERE sitting_id = ? AND epoch = 1 AND seq = 3`, sit); got != "e2e-late-three" {
+		t.Fatalf("central promoted seq3 value=%s want 'e2e-late-three'", got)
+	}
+	if got := l02QueryString(t, h.centralStore, `SELECT value FROM answer_ops WHERE sitting_id = ? AND epoch = 1 AND seq = 1`, sit); got != "e2e-one" {
+		t.Fatalf("central seq1 value=%s want 'e2e-one'", got)
+	}
+	// Central submission receipt matches edge rev3 SUBMITTED receipt (immutable identity fields + hash/final_seq/status).
+	if got := l02QueryString(t, h.centralStore, `SELECT submission_id || '|' || epoch || '|' || final_seq || '|' || status || '|' || answer_hash || '|' || submitted_at FROM submissions WHERE sitting_id = ?`, sit); got != r1.SubmissionID+"|1|3|SUBMITTED|"+wantHash3+"|"+r1.SubmittedAt {
+		t.Fatalf("central submission receipt mismatch: %s", got)
+	}
+	// Central's own computed answer hash (from UNION over central answer_ops) matches edge receipt hash and was recorded on edge.
+	if got := l02QueryString(t, h.edgeSrv.Service.DB, `SELECT answer_hash FROM central_hashes WHERE sitting_id = ?`, sit); got != wantHash3 {
+		t.Fatalf("edge central_hashes after final drain=%s want %s", got, wantHash3)
+	}
+	// Every outbox row on edge, including all quarantine copies, is marked delivered.
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL`); n != 0 {
+		t.Fatalf("edge pending outbox after drain=%d want 0", n)
+	}
+	if n := scalarInt(t, ctx, h.edgeSrv.Service.DB, `SELECT COUNT(*) FROM outbox WHERE dedup_key = ? AND delivered_at IS NULL`, "quarantine:"+qid); n != 0 {
+		t.Fatalf("undelivered quarantine outbox copies=%d want 0", n)
+	}
+}

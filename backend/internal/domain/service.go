@@ -463,6 +463,7 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 	}
 	opsInsertedCount := 0
 	anyNewQuarantineInserted := false
+	insertedNewAnswerQuarantine := false
 
 	for _, op := range batch.Operations {
 		if op.SittingID != batch.SittingID || op.Epoch != batch.Epoch {
@@ -486,6 +487,7 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 					return contracts.AnswerAck{}, err
 				}
 				anyNewQuarantineInserted = true
+				insertedNewAnswerQuarantine = true
 			}
 			continue
 		}
@@ -514,6 +516,7 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 					return contracts.AnswerAck{}, err
 				}
 				anyNewQuarantineInserted = true
+				insertedNewAnswerQuarantine = true
 			}
 			continue
 		}
@@ -533,6 +536,7 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 					return contracts.AnswerAck{}, err
 				}
 				anyNewQuarantineInserted = true
+				insertedNewAnswerQuarantine = true
 			}
 			continue
 		}
@@ -562,6 +566,7 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 					return contracts.AnswerAck{}, err
 				}
 				anyNewQuarantineInserted = true
+				insertedNewAnswerQuarantine = true
 			}
 			continue
 		}
@@ -592,7 +597,14 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 	if err := s.V.Validate("answer-ack", ack); err != nil {
 		return contracts.AnswerAck{}, err
 	}
-	if opsInsertedCount > 0 || anyNewQuarantineInserted {
+	receiptChanged := false
+	if insertedNewAnswerQuarantine {
+		receiptChanged, err = s.refreshReceiptTx(ctx, tx, st.SittingID, "late_arrival", "system", "late arrival answer quarantine", now)
+		if err != nil {
+			return contracts.AnswerAck{}, err
+		}
+	}
+	if opsInsertedCount > 0 || anyNewQuarantineInserted || receiptChanged {
 		if err := s.bumpMutationTx(ctx, tx, st.SittingID, st.ExamSessionID, now); err != nil {
 			return contracts.AnswerAck{}, err
 		}
