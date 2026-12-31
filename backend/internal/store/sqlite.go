@@ -52,7 +52,7 @@ func Open(path string) (*DB, error) {
 }
 
 func (d *DB) verifyPragmas() error {
-	var journal, sync string
+	var journal string
 	if err := d.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil {
 		return err
 	}
@@ -66,7 +66,13 @@ func (d *DB) verifyPragmas() error {
 	if syncLevel != 2 { // 2 = FULL
 		return fmt.Errorf("synchronous=%d, want 2 (FULL)", syncLevel)
 	}
-	_ = sync
+	var fk int
+	if err := d.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil {
+		return err
+	}
+	if fk != 1 {
+		return fmt.Errorf("foreign_keys=%d, want 1", fk)
+	}
 	return nil
 }
 
@@ -86,6 +92,22 @@ func firstLine(s string) string {
 	}
 	return strings.TrimSpace(s)
 }
+
+const submissionRevisionsDDL = `CREATE TABLE IF NOT EXISTS submission_revisions (
+		submission_id TEXT NOT NULL,
+		revision INTEGER NOT NULL,
+		sitting_id TEXT NOT NULL,
+		epoch INTEGER NOT NULL,
+		final_seq INTEGER NOT NULL,
+		answer_hash TEXT NOT NULL,
+		status TEXT NOT NULL,
+		submitted_at TEXT NOT NULL,
+		cause TEXT NOT NULL,
+		actor_id TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (submission_id, revision)
+	)`
 
 var EdgeMigrations = []string{
 	`CREATE TABLE IF NOT EXISTS sittings (
@@ -190,6 +212,109 @@ var EdgeMigrations = []string{
 		reason TEXT NOT NULL,
 		created_at TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS outbox_index (
+		outbox_id TEXT PRIMARY KEY,
+		exam_session_id TEXT NOT NULL,
+		sitting_id TEXT NOT NULL,
+		item_type TEXT NOT NULL,
+		dedup_key TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_outbox_index_sitting ON outbox_index(sitting_id, outbox_id)`,
+	`CREATE TABLE IF NOT EXISTS sitting_state_meta (
+		sitting_id TEXT PRIMARY KEY,
+		exam_session_id TEXT NOT NULL,
+		entered_at TEXT NOT NULL,
+		auto_finalize_at TEXT
+	)`,
+	`CREATE TABLE IF NOT EXISTS sitting_health (
+		sitting_id TEXT PRIMARY KEY,
+		exam_session_id TEXT NOT NULL,
+		last_seen_at TEXT,
+		last_heartbeat_event_at TEXT,
+		offline_signal_at TEXT,
+		last_seen_seq INTEGER NOT NULL DEFAULT 0,
+		last_offline_signal_seq INTEGER NOT NULL DEFAULT 0,
+		last_mutation_at TEXT,
+		mutation_seq INTEGER NOT NULL DEFAULT 0,
+		last_synced_mutation_seq INTEGER NOT NULL DEFAULT 0,
+		last_clean_sync_at TEXT,
+		last_clean_sync_conflict_id INTEGER NOT NULL DEFAULT 0,
+		confirmed_receipt_revision INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS sync_conflicts (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		conflict_id TEXT NOT NULL UNIQUE,
+		outbox_id TEXT NOT NULL,
+		sitting_id TEXT NOT NULL,
+		item_type TEXT NOT NULL,
+		dedup_key TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		recorded_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS retention_holds (
+		exam_session_id TEXT PRIMARY KEY,
+		reason TEXT NOT NULL,
+		set_by TEXT NOT NULL,
+		set_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS session_assessment_class (
+		exam_session_id TEXT PRIMARY KEY,
+		assessment_class TEXT NOT NULL CHECK (assessment_class IN ('MOCK', 'LIVE')),
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS sitting_transitions (
+		transition_id TEXT PRIMARY KEY,
+		sitting_id TEXT NOT NULL,
+		exam_session_id TEXT NOT NULL,
+		from_state TEXT NOT NULL,
+		to_state TEXT NOT NULL,
+		actor_type TEXT NOT NULL,
+		actor_id TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_sitting_transitions_sitting ON sitting_transitions(sitting_id, created_at)`,
+	`CREATE TABLE IF NOT EXISTS time_grants (
+		grant_id TEXT PRIMARY KEY,
+		sitting_id TEXT NOT NULL,
+		exam_session_id TEXT NOT NULL,
+		staff_id TEXT NOT NULL,
+		role TEXT NOT NULL,
+		extend_seconds INTEGER NOT NULL,
+		old_deadline_at TEXT,
+		new_deadline_at TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS review_decisions (
+		decision_id TEXT PRIMARY KEY,
+		quarantine_id TEXT NOT NULL UNIQUE,
+		sitting_id TEXT NOT NULL,
+		exam_session_id TEXT NOT NULL,
+		actor_id TEXT NOT NULL,
+		role TEXT NOT NULL,
+		decision TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		promoted_epoch INTEGER,
+		promoted_seq INTEGER,
+		created_at TEXT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS retention_runs (
+		run_id TEXT PRIMARY KEY,
+		policy_id TEXT NOT NULL,
+		policy_version INTEGER NOT NULL,
+		policy_json TEXT NOT NULL,
+		dry_run INTEGER NOT NULL,
+		actor TEXT NOT NULL,
+		role TEXT NOT NULL,
+		reason TEXT NOT NULL,
+		started_at TEXT NOT NULL,
+		completed_at TEXT NOT NULL,
+		report_json TEXT NOT NULL
+	)`,
+	submissionRevisionsDDL,
 }
 
 var CentralMigrations = []string{
@@ -273,6 +398,7 @@ var CentralMigrations = []string{
 		institution_id TEXT,
 		created_at TEXT NOT NULL
 	)`,
+	submissionRevisionsDDL,
 }
 
 var ErrNotFound = errors.New("not found")

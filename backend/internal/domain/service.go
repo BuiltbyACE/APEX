@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -20,16 +21,28 @@ import (
 // central when remote sittings are built later). Every write commits domain rows
 // and outbox rows in one SQLite transaction before returning an acknowledgement.
 type Service struct {
-	DB               *store.DB
-	V                *contracts.Validator
-	StaffToken       string // dev-mode only shared fallback; never honored when DevMode is false
-	StaffCredentials map[string]StaffAccount
-	DevMode          bool
-	Now              func() string
+	DB                        *store.DB
+	V                         *contracts.Validator
+	StaffToken                string // dev-mode only shared fallback; never honored when DevMode is false
+	StaffCredentials          map[string]StaffAccount
+	DevMode                   bool
+	Now                       func() string
+	FinalizeDelay             time.Duration
+	StaleAfter                time.Duration
+	OfflineAfter              time.Duration
+	RetentionBeforeCommitHook func(ctx context.Context, sessionID string) error
 }
 
 func NewService(db *store.DB, v *contracts.Validator, staffToken string) *Service {
-	return &Service{DB: db, V: v, StaffToken: staffToken, Now: contracts.UTCNow}
+	return &Service{
+		DB:            db,
+		V:             v,
+		StaffToken:    staffToken,
+		Now:           contracts.UTCNow,
+		FinalizeDelay: 0,
+		StaleAfter:    10 * time.Second,
+		OfflineAfter:  30 * time.Second,
+	}
 }
 
 type Sitting struct {
@@ -50,31 +63,20 @@ func (s *Service) ProvisionSitting(ctx context.Context, sittingID, sittingCode, 
 	if sittingID == "" || sessionID == "" || institutionID == "" || clientToken == "" {
 		return Sitting{}, newError(CodeInvalidInput, "sitting_id, exam_session_id, institution_id and client_token are required")
 	}
-	var closedOne int
-	err := s.DB.QueryRowContext(ctx, `SELECT 1 FROM session_closures WHERE exam_session_id = ?`, sessionID).Scan(&closedOne)
-	if err == nil {
-		return Sitting{}, newError(CodeAlreadyClosed, "exam session is closed")
-	}
-	if err != sql.ErrNoRows {
+	now := s.Now()
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
 		return Sitting{}, err
 	}
-	now := s.Now()
-	_, err = s.DB.ExecContext(ctx, `
-		INSERT INTO sittings (sitting_id, sitting_code, exam_session_id, institution_id, state, client_token,
-			active_epoch, ack_seq, highest_committed_seq, deadline_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 'ACTIVE', ?, 1, 0, 0, ?, ?, ?)`,
-		sittingID, nullString(sittingCode), sessionID, institutionID, clientToken, nullString(deadline), now, now)
+	defer tx.Rollback()
+	st, err := s.provisionSittingTx(ctx, tx, sittingID, sittingCode, sessionID, institutionID, clientToken, deadline, "ACTIVE", now)
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return Sitting{}, newError(CodeConflict, "sitting already exists")
-		}
-		return Sitting{}, fmt.Errorf("provision sitting: %w", err)
+		return Sitting{}, err
 	}
-	return Sitting{
-		SittingID: sittingID, ExamSessionID: sessionID, InstitutionID: institutionID,
-		State: "ACTIVE", ClientToken: clientToken, ActiveEpoch: 1,
-		DeadlineAt: nullable(deadline),
-	}, nil
+	if err := tx.Commit(); err != nil {
+		return Sitting{}, err
+	}
+	return st, nil
 }
 
 type AuthenticateResponse struct {
@@ -331,14 +333,14 @@ type quarantineInput struct {
 	Raw        any
 }
 
-func quarantineTx(ctx context.Context, tx *sql.Tx, sittingID, now string, q quarantineInput) (contracts.QuarantineRecord, error) {
+func quarantineTx(ctx context.Context, tx *sql.Tx, sittingID, now string, q quarantineInput) (contracts.QuarantineRecord, bool, error) {
 	rawMap, err := asMap(q.Raw)
 	if err != nil {
-		return contracts.QuarantineRecord{}, err
+		return contracts.QuarantineRecord{}, false, err
 	}
 	rawKey, err := canonicalJSON(rawMap)
 	if err != nil {
-		return contracts.QuarantineRecord{}, err
+		return contracts.QuarantineRecord{}, false, err
 	}
 	rec := contracts.QuarantineRecord{
 		QuarantineID:  uuid.NewString(),
@@ -351,32 +353,37 @@ func quarantineTx(ctx context.Context, tx *sql.Tx, sittingID, now string, q quar
 	}
 	cj, err := canonicalJSON(rec)
 	if err != nil {
-		return contracts.QuarantineRecord{}, err
+		return contracts.QuarantineRecord{}, false, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO quarantine
+	res, err := tx.ExecContext(ctx, `INSERT INTO quarantine
 		(quarantine_id, sitting_id, reason, record_type, raw_key, raw_json, quarantined_at, disposition)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (sitting_id, reason, record_type, raw_key) DO NOTHING`,
 		rec.QuarantineID, rec.SittingID, rec.Reason, rec.RecordType, rawKey, cj, rec.QuarantinedAt, rec.Disposition)
 	if err != nil {
-		return contracts.QuarantineRecord{}, err
+		return contracts.QuarantineRecord{}, false, err
 	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return contracts.QuarantineRecord{}, false, err
+	}
+	inserted := rows > 0
 	// On retry, reuse the existing quarantine_id so outbox dedup stays stable.
 	var existingID, existingJSON string
 	err = tx.QueryRowContext(ctx, `SELECT quarantine_id, raw_json FROM quarantine
 		WHERE sitting_id = ? AND reason = ? AND record_type = ? AND raw_key = ?`,
 		sittingID, q.Reason, q.RecordType, rawKey).Scan(&existingID, &existingJSON)
 	if err != nil {
-		return contracts.QuarantineRecord{}, err
+		return contracts.QuarantineRecord{}, false, err
 	}
 	if err := json.Unmarshal([]byte(existingJSON), &rec); err != nil {
-		return contracts.QuarantineRecord{}, err
+		return contracts.QuarantineRecord{}, false, err
 	}
 	rec.QuarantineID = existingID
-	return rec, nil
+	return rec, inserted, nil
 }
 
-func outboxTx(ctx context.Context, tx *sql.Tx, sessionID, itemType, dedupKey string, payload any, now string) error {
+func outboxTx(ctx context.Context, tx *sql.Tx, sessionID, sittingID, itemType, dedupKey string, payload any, now string) error {
 	m, err := asMap(payload)
 	if err != nil {
 		return err
@@ -385,10 +392,17 @@ func outboxTx(ctx context.Context, tx *sql.Tx, sessionID, itemType, dedupKey str
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO outbox
+	outboxID := uuid.NewString()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO outbox
 		(outbox_id, exam_session_id, item_type, dedup_key, payload_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
-		uuid.NewString(), sessionID, itemType, dedupKey, string(cj), now)
+		outboxID, sessionID, itemType, dedupKey, string(cj), now); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO outbox_index
+		(outbox_id, exam_session_id, sitting_id, item_type, dedup_key, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)`,
+		outboxID, sessionID, sittingID, itemType, dedupKey, now)
 	return err
 }
 
@@ -431,8 +445,23 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 		Conflicts:  []contracts.AckConflict{},
 		ServerTime: now,
 	}
+	if st.State == "SCHEDULED" || st.State == "CHECKING" || st.State == "SUSPENDED" {
+		return contracts.AnswerAck{}, newError(CodeConflict, "sitting is not accepting answers in state "+st.State)
+	}
 	tokenMatch := cs == credOK
-	terminalState := st.State == "SUBMITTED" || st.State == "TIME_EXPIRED" || st.State == "TERMINATED" || st.State == "CANCELLED"
+	nowT, err := time.Parse(time.RFC3339Nano, now)
+	if err != nil {
+		return contracts.AnswerAck{}, err
+	}
+	var deadlineT time.Time
+	if st.DeadlineAt != nil && *st.DeadlineAt != "" {
+		deadlineT, err = time.Parse(time.RFC3339Nano, *st.DeadlineAt)
+		if err != nil {
+			return contracts.AnswerAck{}, newError(CodeForbidden, "sitting deadline is invalid")
+		}
+	}
+	opsInsertedCount := 0
+	anyNewQuarantineInserted := false
 
 	for _, op := range batch.Operations {
 		if op.SittingID != batch.SittingID || op.Epoch != batch.Epoch {
@@ -441,18 +470,21 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 		conflict := contracts.AckConflict{SittingID: op.SittingID, Epoch: op.Epoch, Seq: op.Seq}
 
 		// Terminal sittings never accept new operations: they are reviewed by a person.
-		if terminalState {
+		if isTerminalSittingState(st.State) {
 			conflict.Reason = "after_deadline"
 			ack.Status = "PARTIAL_CONFLICT"
 			ack.Conflicts = append(ack.Conflicts, conflict)
-			q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+			q, inserted, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
 				Reason: "after_deadline", RecordType: "answer_operation", Raw: op,
 			})
 			if err != nil {
 				return contracts.AnswerAck{}, err
 			}
-			if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
-				return contracts.AnswerAck{}, err
+			if inserted {
+				if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+					return contracts.AnswerAck{}, err
+				}
+				anyNewQuarantineInserted = true
 			}
 			continue
 		}
@@ -470,14 +502,36 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 				ack.Status = "TRANSFER_REQUIRED"
 			}
 			ack.Conflicts = append(ack.Conflicts, conflict)
-			q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+			q, inserted, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
 				Reason: reason, RecordType: "answer_operation", Raw: op,
 			})
 			if err != nil {
 				return contracts.AnswerAck{}, err
 			}
-			if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+			if inserted {
+				if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+					return contracts.AnswerAck{}, err
+				}
+				anyNewQuarantineInserted = true
+			}
+			continue
+		}
+
+		if st.DeadlineAt != nil && *st.DeadlineAt != "" && !nowT.Before(deadlineT) {
+			conflict.Reason = "after_deadline"
+			ack.Status = "PARTIAL_CONFLICT"
+			ack.Conflicts = append(ack.Conflicts, conflict)
+			q, inserted, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+				Reason: "after_deadline", RecordType: "answer_operation", Raw: op,
+			})
+			if err != nil {
 				return contracts.AnswerAck{}, err
+			}
+			if inserted {
+				if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+					return contracts.AnswerAck{}, err
+				}
+				anyNewQuarantineInserted = true
 			}
 			continue
 		}
@@ -496,14 +550,17 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 			conflict.Reason = "content_conflict"
 			ack.Status = "PARTIAL_CONFLICT"
 			ack.Conflicts = append(ack.Conflicts, conflict)
-			q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+			q, inserted, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
 				Reason: "content_conflict", RecordType: "answer_operation", Raw: op,
 			})
 			if err != nil {
 				return contracts.AnswerAck{}, err
 			}
-			if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
-				return contracts.AnswerAck{}, err
+			if inserted {
+				if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+					return contracts.AnswerAck{}, err
+				}
+				anyNewQuarantineInserted = true
 			}
 			continue
 		}
@@ -516,9 +573,10 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 			op.SittingID, op.Epoch, op.Seq, op.QuestionID, op.Value, op.ClientTime, cj, now); err != nil {
 			return contracts.AnswerAck{}, err
 		}
-		if err := outboxTx(ctx, tx, st.ExamSessionID, "answer_operation", answerDedupKey(op), op, now); err != nil {
+		if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "answer_operation", answerDedupKey(op), op, now); err != nil {
 			return contracts.AnswerAck{}, err
 		}
+		opsInsertedCount++
 	}
 
 	ackSeq, highest, err := s.refreshSeqs(ctx, tx, st.SittingID, now)
@@ -532,6 +590,11 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 	}
 	if err := s.V.Validate("answer-ack", ack); err != nil {
 		return contracts.AnswerAck{}, err
+	}
+	if opsInsertedCount > 0 || anyNewQuarantineInserted {
+		if err := s.bumpMutationTx(ctx, tx, st.SittingID, st.ExamSessionID, now); err != nil {
+			return contracts.AnswerAck{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return contracts.AnswerAck{}, err
@@ -594,6 +657,22 @@ func (s *Service) Submit(ctx context.Context, req contracts.SubmitRequest, crede
 		return contracts.Receipt{}, err
 	} else if closed {
 		return contracts.Receipt{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
+	if st.State != "ACTIVE" {
+		return contracts.Receipt{}, newError(CodeConflict, "sitting is not ACTIVE")
+	}
+	if st.DeadlineAt != nil && *st.DeadlineAt != "" {
+		nowT, err := time.Parse(time.RFC3339Nano, now)
+		if err != nil {
+			return contracts.Receipt{}, newError(CodeForbidden, "sitting deadline is invalid")
+		}
+		deadlineT, err := time.Parse(time.RFC3339Nano, *st.DeadlineAt)
+		if err != nil {
+			return contracts.Receipt{}, newError(CodeForbidden, "sitting deadline is invalid")
+		}
+		if !nowT.Before(deadlineT) {
+			return contracts.Receipt{}, newError(CodeConflict, "sitting deadline has passed")
+		}
 	}
 	// A submission_id already used by a different sitting is a clean conflict (409),
 	// never a primary-key constraint failure (500).
@@ -714,7 +793,7 @@ func (s *Service) commitSubmission(ctx context.Context, tx *sql.Tx, st Sitting, 
 	if _, err := tx.ExecContext(ctx, `UPDATE sittings SET state = 'SUBMITTED', updated_at = ? WHERE sitting_id = ?`, now, st.SittingID); err != nil {
 		return contracts.Receipt{}, err
 	}
-	if err := outboxTx(ctx, tx, st.ExamSessionID, "receipt", "receipt:"+receipt.SubmissionID, receipt, now); err != nil {
+	if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "receipt", "receipt:"+receipt.SubmissionID, receipt, now); err != nil {
 		return contracts.Receipt{}, err
 	}
 	return receipt, nil
@@ -834,7 +913,7 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest, cre
 				if err != nil {
 					return contracts.EventAck{}, err
 				}
-				if err := outboxTx(ctx, tx, st.ExamSessionID, "event_envelope", "event:"+ev.EventID, json.RawMessage(payload), now); err != nil {
+				if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "event_envelope", "event:"+ev.EventID, json.RawMessage(payload), now); err != nil {
 					return contracts.EventAck{}, err
 				}
 				ack.AcceptedEventIDs = append(ack.AcceptedEventIDs, ev.EventID)
@@ -842,14 +921,16 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest, cre
 			}
 		}
 		ack.Conflicts = append(ack.Conflicts, contracts.EventConflict{EventID: evID, Reason: conflictReason})
-		q, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
+		q, inserted, err := quarantineTx(ctx, tx, st.SittingID, now, quarantineInput{
 			Reason: conflictReason, RecordType: "event_envelope", Raw: m,
 		})
 		if err != nil {
 			return contracts.EventAck{}, err
 		}
-		if err := outboxTx(ctx, tx, st.ExamSessionID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
-			return contracts.EventAck{}, err
+		if inserted {
+			if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
+				return contracts.EventAck{}, err
+			}
 		}
 	}
 	if err := s.V.Validate("event-ack", ack); err != nil {
@@ -891,7 +972,8 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, a
 	if err := s.V.Validate("transfer-request", req); err != nil {
 		return contracts.TransferResponse{}, newError(CodeInvalidInput, "invalid transfer request")
 	}
-	if strings.TrimSpace(req.Reason) == "" {
+	trimmedReason := strings.TrimSpace(req.Reason)
+	if trimmedReason == "" || utf8.RuneCountInString(trimmedReason) > 2000 {
 		return contracts.TransferResponse{}, newError(CodeInvalidInput, "reason is required")
 	}
 	if err := s.verifyStaff(auth, "", RoleInvigilator); err != nil {
@@ -932,6 +1014,11 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, a
 		return contracts.TransferResponse{}, err
 	} else if closed {
 		return contracts.TransferResponse{}, newError(CodeAlreadyClosed, "exam session is closed")
+	}
+	// SUBMITTED/TIME_EXPIRED remain transferable for credential-rotation/recovery flows;
+	// TERMINATED/CANCELLED are hard terminal and cannot be transferred.
+	if st.State == "TERMINATED" || st.State == "CANCELLED" {
+		return contracts.TransferResponse{}, newError(CodeConflict, "sitting is not transferable in terminal state")
 	}
 	newCred := uuid.NewString()
 	role := RoleInvigilator
@@ -978,7 +1065,10 @@ func (s *Service) Transfer(ctx context.Context, req contracts.TransferRequest, a
 	if err != nil {
 		return contracts.TransferResponse{}, err
 	}
-	if err := outboxTx(ctx, tx, st.ExamSessionID, "transfer", "transfer:"+resp.TransferID, json.RawMessage(payload), now); err != nil {
+	if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "transfer", "transfer:"+resp.TransferID, json.RawMessage(payload), now); err != nil {
+		return contracts.TransferResponse{}, err
+	}
+	if err := s.bumpMutationTx(ctx, tx, st.SittingID, st.ExamSessionID, now); err != nil {
 		return contracts.TransferResponse{}, err
 	}
 	if err := tx.Commit(); err != nil {

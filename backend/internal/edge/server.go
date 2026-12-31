@@ -102,6 +102,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/sittings/{id}/submit", s.submit)
 	mux.HandleFunc("POST /api/v1/sittings/{id}/events", s.events)
 	mux.HandleFunc("POST /api/v1/sittings/{id}/transfer", s.transfer)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/pause", s.pauseSitting)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/resume", s.resumeSitting)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/terminate", s.terminateSitting)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/cancel", s.cancelSitting)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/activate", s.activateSitting)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/expire", s.expireSitting)
+	mux.HandleFunc("POST /api/v1/sittings/{id}/time-grant", s.grantTimeSitting)
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/close", s.closeSession)
 	mux.HandleFunc("POST /api/v1/edge/sessions/{id}/purge", s.purgeSession)
 	mux.HandleFunc("POST /api/v1/edge/sync/now", s.syncNow)
@@ -503,11 +510,138 @@ func readReasonBody(w http.ResponseWriter, r *http.Request) (string, bool) {
 	var body struct {
 		Reason string `json:"reason"`
 	}
-	if err := json.Unmarshal(raw, &body); err != nil {
+	if err := decodeStrict(raw, &body); err != nil {
 		writeDomainError(w, domain.NewInvalidInput("invalid request body"))
 		return "", false
 	}
 	return body.Reason, true
+}
+
+func (s *Server) pauseSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
+		return
+	}
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.Service.PauseSittingByStaff(r.Context(), r.PathValue("id"), auth, reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) resumeSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
+		return
+	}
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.Service.ResumeSittingByStaff(r.Context(), r.PathValue("id"), auth, reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) terminateSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
+		return
+	}
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.Service.TerminateSittingByStaff(r.Context(), r.PathValue("id"), auth, reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) cancelSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
+		return
+	}
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.Service.CancelSittingByStaff(r.Context(), r.PathValue("id"), auth, reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) activateSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
+		return
+	}
+	reason, ok := readReasonBody(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.Service.ActivateSittingByStaff(r.Context(), r.PathValue("id"), auth, reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) expireSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	var body struct {
+		Reason         string  `json:"reason"`
+		AutoFinalizeAt *string `json:"auto_finalize_at"`
+	}
+	if err := decodeStrict(readBody(r), &body); err != nil {
+		writeDomainError(w, domain.NewInvalidInput("invalid request body"))
+		return
+	}
+	res, err := s.Service.ExpireSittingByStaff(r.Context(), r.PathValue("id"), auth, body.Reason, body.AutoFinalizeAt)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) grantTimeSitting(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator)
+	if !ok {
+		return
+	}
+	var body struct {
+		Reason        string `json:"reason"`
+		ExtendSeconds int    `json:"extend_seconds"`
+	}
+	if err := decodeStrict(readBody(r), &body); err != nil {
+		writeDomainError(w, domain.NewInvalidInput("invalid request body"))
+		return
+	}
+	res, err := s.Service.GrantTimeByStaff(r.Context(), r.PathValue("id"), auth, body.ExtendSeconds, body.Reason)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) syncNow(w http.ResponseWriter, r *http.Request) {
@@ -530,9 +664,16 @@ func readBody(r *http.Request) []byte {
 }
 
 func decodeStrict(raw []byte, dst any) error {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("trailing JSON data")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
