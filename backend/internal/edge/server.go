@@ -117,6 +117,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/review/queue", s.reviewQueue)
 	mux.HandleFunc("GET /api/v1/quarantine/{id}", s.quarantineDetail)
 	mux.HandleFunc("POST /api/v1/quarantine/{id}/decision", s.quarantineDecision)
+	mux.HandleFunc("GET /api/v1/sittings/{id}/health", s.sittingHealth)
+	mux.HandleFunc("GET /api/v1/exam-sessions/{id}/status", s.examSessionStatus)
 	return mux
 }
 
@@ -505,6 +507,32 @@ func (s *Server) purgeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "purged", "exam_session_id": r.PathValue("id")})
+}
+
+func (s *Server) sittingHealth(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	report, err := s.Service.GetSittingHealth(r.Context(), r.PathValue("id"), auth)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) examSessionStatus(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.authenticateStaff(w, r, domain.RoleInvigilator, domain.RoleOperator)
+	if !ok {
+		return
+	}
+	report, err := s.Service.GetExamSessionStatus(r.Context(), r.PathValue("id"), auth)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func readReasonBody(w http.ResponseWriter, r *http.Request) (string, bool) {

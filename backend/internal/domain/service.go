@@ -103,6 +103,7 @@ func (s *Service) Authenticate(ctx context.Context, code string) (AuthenticateRe
 		return AuthenticateResponse{}, err
 	}
 	defer tx.Rollback()
+	now := s.Now()
 	var (
 		resp       AuthenticateResponse
 		deadlineNS sql.NullString
@@ -121,7 +122,7 @@ func (s *Service) Authenticate(ctx context.Context, code string) (AuthenticateRe
 		return AuthenticateResponse{}, newError(CodeConflict, "sitting is no longer active")
 	}
 	if deadlineNS.Valid && deadlineNS.String != "" {
-		nowT, errNow := time.Parse(time.RFC3339Nano, s.Now())
+		nowT, errNow := time.Parse(time.RFC3339Nano, now)
 		deadlineT, errDeadline := time.Parse(time.RFC3339Nano, deadlineNS.String)
 		if errDeadline != nil {
 			return AuthenticateResponse{}, newError(CodeForbidden, "sitting deadline is invalid")
@@ -143,7 +144,10 @@ func (s *Service) Authenticate(ctx context.Context, code string) (AuthenticateRe
 	deviceCred := uuid.NewString()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO device_credentials
 		(credential_hash, sitting_id, epoch, issued_at, revoked_at) VALUES (?, ?, ?, ?, NULL)`,
-		sha256Hex(deviceCred), resp.SittingID, resp.Epoch, s.Now()); err != nil {
+		sha256Hex(deviceCred), resp.SittingID, resp.Epoch, now); err != nil {
+		return AuthenticateResponse{}, err
+	}
+	if err := s.touchConnectionTx(ctx, tx, resp.SittingID, resp.ExamSessionID, now, false, false); err != nil {
 		return AuthenticateResponse{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -609,6 +613,11 @@ func (s *Service) IngestAnswers(ctx context.Context, batch contracts.AnswerBatch
 			return contracts.AnswerAck{}, err
 		}
 	}
+	if cs == credOK {
+		if err := s.touchConnectionTx(ctx, tx, st.SittingID, st.ExamSessionID, now, false, false); err != nil {
+			return contracts.AnswerAck{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return contracts.AnswerAck{}, err
 	}
@@ -818,6 +827,8 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest, cre
 		ServerTime:       now,
 	}
 	tokenMatch := cs == credOK
+	eventsAnyNewQuarantineInserted := false
+	hasHeartbeat, hasOffline := false, false
 	for _, rawEv := range batch.Events {
 		var m map[string]any
 		dec := json.NewDecoder(bytes.NewReader(rawEv))
@@ -882,6 +893,12 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest, cre
 				if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "event_envelope", "event:"+ev.EventID, json.RawMessage(payload), now); err != nil {
 					return contracts.EventAck{}, err
 				}
+				if ev.Category == "technical" && ev.EventType == "heartbeat" {
+					hasHeartbeat = true
+				}
+				if ev.Category == "technical" && ev.EventType == "client_offline" {
+					hasOffline = true
+				}
 				ack.AcceptedEventIDs = append(ack.AcceptedEventIDs, ev.EventID)
 				continue
 			}
@@ -897,10 +914,21 @@ func (s *Service) IngestEvents(ctx context.Context, batch EventBatchRequest, cre
 			if err := outboxTx(ctx, tx, st.ExamSessionID, st.SittingID, "quarantine_record", "quarantine:"+q.QuarantineID, q, now); err != nil {
 				return contracts.EventAck{}, err
 			}
+			eventsAnyNewQuarantineInserted = true
 		}
 	}
 	if err := s.V.Validate("event-ack", ack); err != nil {
 		return contracts.EventAck{}, err
+	}
+	if eventsAnyNewQuarantineInserted {
+		if err := s.bumpMutationTx(ctx, tx, st.SittingID, st.ExamSessionID, now); err != nil {
+			return contracts.EventAck{}, err
+		}
+	}
+	if cs == credOK {
+		if err := s.touchConnectionTx(ctx, tx, st.SittingID, st.ExamSessionID, now, hasOffline, hasHeartbeat); err != nil {
+			return contracts.EventAck{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return contracts.EventAck{}, err
@@ -1123,6 +1151,223 @@ func (s *Service) RecordSyncAck(ctx context.Context, ack contracts.SyncAck) erro
 			return err
 		}
 	}
+
+	// L-03 watermarks: deduplicated conflict log per outbox_id plus per-sitting
+	// conflict counts for this ack (unknown outbox IDs are skipped entirely).
+	ackConflictCount := map[string]int{}
+	seenConflictOutbox := map[string]bool{}
+	for _, c := range ack.Conflicts {
+		if seenConflictOutbox[c.OutboxID] {
+			continue
+		}
+		seenConflictOutbox[c.OutboxID] = true
+		var examSessionID, outboxItemType, dedupKey, payloadJSON, idxSittingID, idxItemType string
+		err := tx.QueryRowContext(ctx, `SELECT o.exam_session_id, o.item_type, o.dedup_key, o.payload_json,
+			COALESCE(oi.sitting_id, ''), COALESCE(oi.item_type, '')
+			FROM outbox o LEFT JOIN outbox_index oi ON o.outbox_id = oi.outbox_id
+			WHERE o.outbox_id = ?`, c.OutboxID).Scan(
+			&examSessionID, &outboxItemType, &dedupKey, &payloadJSON, &idxSittingID, &idxItemType)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		sittingID := idxSittingID
+		if sittingID == "" {
+			var payloadMap map[string]any
+			if err := json.Unmarshal([]byte(payloadJSON), &payloadMap); err != nil {
+				return err
+			}
+			sittingID, _ = payloadMap["sitting_id"].(string)
+		}
+		itemType := idxItemType
+		if itemType == "" {
+			itemType = outboxItemType
+		}
+		dk := dedupKey
+		if dk == "" {
+			dk = c.DedupKey
+		}
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sync_conflicts WHERE outbox_id = ?)`, c.OutboxID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO sync_conflicts
+				(conflict_id, outbox_id, sitting_id, item_type, dedup_key, reason, recorded_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				uuid.NewString(), c.OutboxID, sittingID, itemType, dk, c.Reason, now); err != nil {
+				return err
+			}
+		}
+		if sittingID != "" {
+			ackConflictCount[sittingID]++
+		}
+	}
+	var maxConflictID int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM sync_conflicts`).Scan(&maxConflictID); err != nil {
+		return err
+	}
+
+	acceptedMaxRev := map[string]int64{}
+	affectedSessions := map[string]bool{}
+	seenAccounted := map[string]bool{}
+	accountedIDs := []string{}
+	for _, id := range ack.AcceptedOutboxIDs {
+		if !seenAccounted[id] {
+			seenAccounted[id] = true
+			accountedIDs = append(accountedIDs, id)
+		}
+	}
+	for _, c := range ack.Conflicts {
+		if !seenAccounted[c.OutboxID] {
+			seenAccounted[c.OutboxID] = true
+			accountedIDs = append(accountedIDs, c.OutboxID)
+		}
+	}
+	sort.Strings(accountedIDs)
+	for _, outboxID := range accountedIDs {
+		var examSessionID string
+		err := tx.QueryRowContext(ctx, `SELECT exam_session_id FROM outbox WHERE outbox_id = ?`, outboxID).Scan(&examSessionID)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if examSessionID != "" {
+			affectedSessions[examSessionID] = true
+		}
+	}
+	hashSittingIDs := make([]string, 0, len(ack.AnswerHashes))
+	for sittingID := range ack.AnswerHashes {
+		hashSittingIDs = append(hashSittingIDs, sittingID)
+	}
+	sort.Strings(hashSittingIDs)
+	for _, sittingID := range hashSittingIDs {
+		var examSessionID string
+		err := tx.QueryRowContext(ctx, `SELECT exam_session_id FROM sittings WHERE sitting_id = ?`, sittingID).Scan(&examSessionID)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if examSessionID != "" {
+			affectedSessions[examSessionID] = true
+		}
+	}
+
+	acceptedSeen := map[string]bool{}
+	acceptedIDs := []string{}
+	for _, id := range ack.AcceptedOutboxIDs {
+		if !acceptedSeen[id] {
+			acceptedSeen[id] = true
+			acceptedIDs = append(acceptedIDs, id)
+		}
+	}
+	sort.Strings(acceptedIDs)
+	for _, outboxID := range acceptedIDs {
+		var sittingID, itemType, payloadJSON string
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(oi.sitting_id, ''), COALESCE(oi.item_type, o.item_type), o.payload_json
+			FROM outbox o LEFT JOIN outbox_index oi ON o.outbox_id = oi.outbox_id
+			WHERE o.outbox_id = ?`, outboxID).Scan(&sittingID, &itemType, &payloadJSON)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if itemType != "receipt" {
+			continue
+		}
+		var r contracts.Receipt
+		if err := json.Unmarshal([]byte(payloadJSON), &r); err != nil {
+			return err
+		}
+		rev := r.Revision
+		if rev < 1 {
+			rev = 1
+		}
+		sid := sittingID
+		if sid == "" {
+			sid = r.SittingID
+		}
+		if sid != "" && rev > acceptedMaxRev[sid] {
+			acceptedMaxRev[sid] = rev
+		}
+	}
+
+	sessionIDs := make([]string, 0, len(affectedSessions))
+	for sessionID := range affectedSessions {
+		sessionIDs = append(sessionIDs, sessionID)
+	}
+	sort.Strings(sessionIDs)
+	for _, sessionID := range sessionIDs {
+		rows, err := tx.QueryContext(ctx, `SELECT sitting_id FROM sittings WHERE exam_session_id = ? ORDER BY sitting_id`, sessionID)
+		if err != nil {
+			return err
+		}
+		sittingIDs := []string{}
+		for rows.Next() {
+			var sittingID string
+			if err := rows.Scan(&sittingID); err != nil {
+				rows.Close()
+				return err
+			}
+			sittingIDs = append(sittingIDs, sittingID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		for _, sittingID := range sittingIDs {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO sitting_health (sitting_id, exam_session_id, updated_at)
+				VALUES (?, ?, ?) ON CONFLICT(sitting_id) DO NOTHING`, sittingID, sessionID, now); err != nil {
+				return err
+			}
+			var curMut, confRev int64
+			if err := tx.QueryRowContext(ctx, `SELECT mutation_seq, confirmed_receipt_revision FROM sitting_health WHERE sitting_id = ?`,
+				sittingID).Scan(&curMut, &confRev); err != nil {
+				return err
+			}
+			ops, err := s.committedOps(ctx, tx, sittingID)
+			if err != nil {
+				return err
+			}
+			localHash, _, err := contracts.CanonicalAnswerHash(sittingID, ops)
+			if err != nil {
+				return err
+			}
+			receipt, err := s.getReceipt(ctx, tx, sittingID)
+			if err != nil {
+				return err
+			}
+			nextConfRev := confRev
+			if acceptedMaxRev[sittingID] > nextConfRev {
+				nextConfRev = acceptedMaxRev[sittingID]
+			}
+			hashGateOK := (len(ops) == 0 && receipt == nil) || ack.AnswerHashes[sittingID] == localHash
+			clean := ackConflictCount[sittingID] == 0 && hashGateOK
+			if clean {
+				if _, err := tx.ExecContext(ctx, `UPDATE sitting_health
+					SET confirmed_receipt_revision = ?, last_clean_sync_at = ?, last_clean_sync_conflict_id = ?,
+						last_synced_mutation_seq = ?, updated_at = ?
+					WHERE sitting_id = ?`, nextConfRev, now, maxConflictID, curMut, now, sittingID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `UPDATE sitting_health
+					SET confirmed_receipt_revision = ?, updated_at = ?
+					WHERE sitting_id = ?`, nextConfRev, now, sittingID); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return tx.Commit()
 }
 
@@ -1140,8 +1385,9 @@ type CloseReport struct {
 // central has confirmed matching submission hashes, and an operator closes the
 // session. Closing seals the session against further writes and is idempotent.
 func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth StaffAuth, reason string) (CloseReport, error) {
-	if strings.TrimSpace(reason) == "" {
-		return CloseReport{}, newError(CodeInvalidInput, "reason is required")
+	trimmedReason, err := validateStaffReason(reason)
+	if err != nil {
+		return CloseReport{}, err
 	}
 	if err := s.verifyStaff(auth, "", RoleOperator); err != nil {
 		return CloseReport{}, err
@@ -1172,7 +1418,7 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth Staf
 		if err := json.Unmarshal([]byte(priorConfirmed), &report.ConfirmedHashes); err != nil {
 			return CloseReport{}, err
 		}
-		if err := s.auditStaffTx(ctx, tx, auth.ID, role, "operator_close", sessionID, reason, now); err != nil {
+		if err := s.auditStaffTx(ctx, tx, auth.ID, role, "operator_close", sessionID, trimmedReason, now); err != nil {
 			return CloseReport{}, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -1188,7 +1434,7 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth Staf
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox WHERE exam_session_id = ? AND delivered_at IS NULL`, sessionID).Scan(&pending); err != nil {
 		return CloseReport{}, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT st.sitting_id, s.answer_hash, c.answer_hash
+	rows, err := tx.QueryContext(ctx, `SELECT st.sitting_id, st.state, s.answer_hash, c.answer_hash
 		FROM sittings st
 		LEFT JOIN submissions s ON s.sitting_id = st.sitting_id
 		LEFT JOIN central_hashes c ON c.sitting_id = st.sitting_id
@@ -1196,6 +1442,26 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth Staf
 	if err != nil {
 		return CloseReport{}, err
 	}
+	type closeSittingRow struct {
+		sittingID           string
+		state               string
+		edgeHash, centralHs sql.NullString
+	}
+	closeRows := []closeSittingRow{}
+	for rows.Next() {
+		var r closeSittingRow
+		if err := rows.Scan(&r.sittingID, &r.state, &r.edgeHash, &r.centralHs); err != nil {
+			rows.Close()
+			return CloseReport{}, err
+		}
+		closeRows = append(closeRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return CloseReport{}, err
+	}
+	rows.Close()
+
 	report := CloseReport{
 		ExamSessionID:       sessionID,
 		PendingOutbox:       pending,
@@ -1204,27 +1470,32 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth Staf
 		ConfirmedHashes:     map[string]string{},
 		ClosedAt:            now,
 	}
-	for rows.Next() {
-		var sittingID string
-		var edgeHash, centralHash sql.NullString
-		if err := rows.Scan(&sittingID, &edgeHash, &centralHash); err != nil {
-			rows.Close()
-			return CloseReport{}, err
-		}
+	for _, r := range closeRows {
 		switch {
-		case !edgeHash.Valid:
-			report.UnsubmittedSittings = append(report.UnsubmittedSittings, sittingID)
-		case !centralHash.Valid || centralHash.String != edgeHash.String:
-			report.HashMismatches[sittingID] = "edge=" + edgeHash.String + " central=" + centralHash.String
+		case r.edgeHash.Valid:
+			if !r.centralHs.Valid || r.centralHs.String != r.edgeHash.String {
+				report.HashMismatches[r.sittingID] = "edge=" + r.edgeHash.String + " central=" + r.centralHs.String
+			} else {
+				report.ConfirmedHashes[r.sittingID] = r.edgeHash.String
+			}
+		case r.state == "CANCELLED" || r.state == "TERMINATED":
+			ops, err := s.committedOps(ctx, tx, r.sittingID)
+			if err != nil {
+				return CloseReport{}, err
+			}
+			localHash, _, err := contracts.CanonicalAnswerHash(r.sittingID, ops)
+			if err != nil {
+				return CloseReport{}, err
+			}
+			if (len(ops) == 0 && !r.centralHs.Valid) || (r.centralHs.Valid && r.centralHs.String == localHash) {
+				report.ConfirmedHashes[r.sittingID] = localHash
+			} else {
+				report.HashMismatches[r.sittingID] = "edge=" + localHash + " central=" + r.centralHs.String
+			}
 		default:
-			report.ConfirmedHashes[sittingID] = edgeHash.String
+			report.UnsubmittedSittings = append(report.UnsubmittedSittings, r.sittingID)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return CloseReport{}, err
-	}
-	rows.Close()
 	sort.Strings(report.UnsubmittedSittings)
 	if pending > 0 || len(report.UnsubmittedSittings) > 0 || len(report.HashMismatches) > 0 {
 		return report, newError(CodeConflict, "session cannot be closed yet", report)
@@ -1237,7 +1508,7 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth Staf
 		VALUES (?, ?, ?)`, sessionID, confirmed, now); err != nil {
 		return CloseReport{}, err
 	}
-	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "operator_close", sessionID, reason, now); err != nil {
+	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "operator_close", sessionID, trimmedReason, now); err != nil {
 		return CloseReport{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1249,8 +1520,9 @@ func (s *Service) OperatorClose(ctx context.Context, sessionID string, auth Staf
 // PurgeClosedSession removes the edge's copy only after OperatorClose succeeded.
 // staff_audit rows (and central audit records) survive purge by design.
 func (s *Service) PurgeClosedSession(ctx context.Context, sessionID string, auth StaffAuth, reason string) error {
-	if strings.TrimSpace(reason) == "" {
-		return newError(CodeInvalidInput, "reason is required")
+	trimmedReason, err := validateStaffReason(reason)
+	if err != nil {
+		return err
 	}
 	if err := s.verifyStaff(auth, "", RoleOperator); err != nil {
 		return err
@@ -1265,6 +1537,23 @@ func (s *Service) PurgeClosedSession(ctx context.Context, sessionID string, auth
 	if err != nil {
 		return err
 	}
+	if acct, ok := s.StaffCredentials[auth.ID]; ok && acct.InstitutionID != "" {
+		var sittingCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sittings WHERE exam_session_id = ?`, sessionID).Scan(&sittingCount); err != nil {
+			return err
+		}
+		if sittingCount == 0 {
+			var purgeOne int
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM staff_audit
+				WHERE action = 'purge_closed_session' AND target = ? AND actor = ? LIMIT 1`, sessionID, auth.ID).Scan(&purgeOne)
+			if err == sql.ErrNoRows {
+				return newError(CodeForbidden, "staff institution scope mismatch")
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
 	var closed string
 	err = tx.QueryRowContext(ctx, `SELECT closed_at FROM session_closures WHERE exam_session_id = ?`, sessionID).Scan(&closed)
 	if err == sql.ErrNoRows {
@@ -1273,14 +1562,33 @@ func (s *Service) PurgeClosedSession(ctx context.Context, sessionID string, auth
 	if err != nil {
 		return err
 	}
+	var pendingOutbox int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox WHERE exam_session_id = ? AND delivered_at IS NULL`, sessionID).Scan(&pendingOutbox); err != nil {
+		return err
+	}
+	if pendingOutbox > 0 {
+		return newError(CodeConflict, "outbox is not fully delivered")
+	}
 	var unsubmitted int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sittings st
 		LEFT JOIN submissions s ON s.sitting_id = st.sitting_id
-		WHERE st.exam_session_id = ? AND s.sitting_id IS NULL`, sessionID).Scan(&unsubmitted); err != nil {
+		WHERE st.exam_session_id = ? AND s.sitting_id IS NULL
+		AND st.state NOT IN ('CANCELLED', 'TERMINATED')`, sessionID).Scan(&unsubmitted); err != nil {
 		return err
 	}
 	if unsubmitted > 0 {
 		return newError(CodeConflict, "session has unsubmitted sittings")
+	}
+	for _, query := range []string{
+		`DELETE FROM outbox_index WHERE exam_session_id = ?`,
+		`DELETE FROM sitting_health WHERE exam_session_id = ?`,
+		`DELETE FROM retention_holds WHERE exam_session_id = ?`,
+		`DELETE FROM sync_conflicts WHERE sitting_id IN (SELECT sitting_id FROM sittings WHERE exam_session_id = ?)`,
+		`DELETE FROM sitting_state_meta WHERE sitting_id IN (SELECT sitting_id FROM sittings WHERE exam_session_id = ?)`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, sessionID); err != nil {
+			return err
+		}
 	}
 	for _, table := range []string{"outbox", "answer_ops", "events", "quarantine", "transfers", "submissions", "central_hashes", "device_credentials", "sittings"} {
 		query := fmt.Sprintf(`DELETE FROM %s WHERE sitting_id IN (SELECT sitting_id FROM sittings WHERE exam_session_id = ?)`, table)
@@ -1291,7 +1599,7 @@ func (s *Service) PurgeClosedSession(ctx context.Context, sessionID string, auth
 			return err
 		}
 	}
-	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "purge_closed_session", sessionID, reason, now); err != nil {
+	if err := s.auditStaffTx(ctx, tx, auth.ID, role, "purge_closed_session", sessionID, trimmedReason, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1311,6 +1619,22 @@ func (s *Service) checkStaffSessionScopeTx(ctx context.Context, tx *sql.Tx, auth
 			}
 			if mismatch > 0 {
 				return "", newError(CodeForbidden, "staff institution scope mismatch")
+			}
+			var sittingCount int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sittings
+				WHERE exam_session_id = ?`, sessionID).Scan(&sittingCount); err != nil {
+				return "", err
+			}
+			if sittingCount == 0 {
+				var auditOne int
+				err := tx.QueryRowContext(ctx, `SELECT 1 FROM staff_audit
+					WHERE target = ? AND actor = ? LIMIT 1`, sessionID, auth.ID).Scan(&auditOne)
+				if err == sql.ErrNoRows {
+					return "", newError(CodeForbidden, "staff institution scope mismatch")
+				}
+				if err != nil {
+					return "", err
+				}
 			}
 		}
 	}

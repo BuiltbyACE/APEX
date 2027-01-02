@@ -1,23 +1,23 @@
 # APEX Delivery Board — Wave 2 (L-01–L-07)
 
-Scope: **synthetic/local only**, branch `main`. Commits and pushes happen only with explicit user approval (the Wave 1 commit `43b8e25`, Slice 1 commit `dbfb6ba`, and Slice 2 commit `6f3931c`, including pushing `main` to `origin/main`, were each explicitly user-approved; Slice 3 is **uncommitted and unpushed**). Waves 3 (`A-*`) and 4 (`R-*`) are not authorized. Pause after every slice until the user says `next`.
+Scope: **synthetic/local only**, branch `main`. Commits and pushes happen only with explicit user approval (the Wave 1 commit `43b8e25`, Slice 1 commit `dbfb6ba`, Slice 2 commit `6f3931c`, and Slice 3 commit `67f5eca`, including pushing `main` to `origin/main`, were each explicitly user-approved; Slice 4 is **uncommitted and unpushed**). Waves 3 (`A-*`) and 4 (`R-*`) are not authorized. Pause after every slice until the user says `next`.
 
 ## Baseline checkpoint and last green gates
 
 - Wave 1 checkpoint commit: `43b8e25f35a9ea82bfa55c4e33b5a91acdab53ad` (parent `dad52834bea6ad8e641aea99f64abf5b7b4dc582`, branch `main`).
 - Slice 1 checkpoint commit: `dbfb6baec764b6afc4cbac87fbb19566026910e7` (`dbfb6ba`, parent `43b8e25`, branch `main`), committed and pushed to `origin/main` under explicit user approval.
-- Slice 2 checkpoint commit: `6f3931cf335b588cd4230fb231718a9ad207a960` (`6f3931c`, parent `dbfb6ba`, branch `main`), committed and pushed to `origin/main` under explicit user approval. Local `main` and `origin/main` both point to `6f3931c` (`main...origin/main` = `0` ahead / `0` behind). Slice 3 changes sit **uncommitted** in the working tree on top of `6f3931c`.
-- Last green gates (Slice 3, run on the exact final working tree over `6f3931c`):
+- Slice 2 checkpoint commit: `6f3931cf335b588cd4230fb231718a9ad207a960` (`6f3931c`, parent `dbfb6ba`, branch `main`), committed and pushed to `origin/main` under explicit user approval.
+- Slice 3 checkpoint commit: `67f5eca1e5c718612797e88fca10c1b96a11c96b` (`67f5eca`, parent `6f3931c`, branch `main`), committed and pushed to `origin/main` under explicit user approval. Local `main` and `origin/main` both point to `67f5eca` (`main...origin/main` = `0` ahead / `0` behind at the Slice 4 gate run). Slice 4 changes sit **uncommitted** in the working tree on top of `67f5eca`.
+- Last green gates (Slice 4, run on the exact final working tree over `67f5eca`):
+  - `gofmt -w tests/health_test.go` from `backend/`: exit 0, **no output**.
   - `gofmt -l internal tests cmd` from `backend/`: exit 0, **no output**.
   - `go build ./...` from `backend/`: exit 0, **no output**.
   - `go vet ./...` from `backend/`: exit 0, **no output**.
-  - `go test ./...` from `backend/`: exit 0 — `ok  	apex/backend/internal/contracts	(cached)`, `ok  	apex/backend/tests	38.256s`, all other listed packages `[no test files]`.
-  - `npm test` from `apps/candidate-web`: exit 0 — `Test Files  6 passed (6)`, `Tests  35 passed (35)` (vitest 5.1.2).
-  - `npm run typecheck` from `apps/candidate-web`: exit 0 — `tsc --noEmit` clean.
+  - `go test ./...` from `backend/`: exit 0 — `?   	apex/backend/cmd/central	[no test files]`, `?   	apex/backend/cmd/edge	[no test files]`, `?   	apex/backend/internal/central	[no test files]`, `ok  	apex/backend/internal/contracts	(cached)`, `?   	apex/backend/internal/deviceauth	[no test files]`, `?   	apex/backend/internal/domain	[no test files]`, `?   	apex/backend/internal/edge	[no test files]`, `?   	apex/backend/internal/logsafe	[no test files]`, `?   	apex/backend/internal/store	[no test files]`, `ok  	apex/backend/tests	91.750s`.
 
 ## Progress summary
 
-- Wave 2 slice completion: **3/6 slices complete (50.0%)**. Slice 1 committed as `dbfb6ba` and Slice 2 as `6f3931c` (both pushed per explicit approval); Slice 3 gates green and **uncommitted/unpushed**; paused for `next`.
+- Wave 2 slice completion: **4/6 slices complete (66.7%)**. Slices 1–3 committed as `dbfb6ba`, `6f3931c`, and `67f5eca` (all pushed per explicit approval); Slice 4 gates green and **uncommitted/unpushed**; paused for `next`.
 - External gates unchanged and non-blocking for synthetic work: privacy checklist **10/10 OPEN**, Mnara §27 **12/12 OPEN**, real SEB kiosk lockdown **EXTERNAL**, Q1 hardware power-cut durability **EXTERNAL**, Q2 camera-disconnect detection **Unproven / EXTERNAL**, L-07 physical power/firmware/UPS validation **EXTERNAL**. `OFFLINE` in health projections means device-credential contact freshness only (landed in Slice 4).
 
 ## Six-slice plan and status
@@ -27,7 +27,7 @@ Scope: **synthetic/local only**, branch `main`. Commits and pushes happen only w
 | 1 | Sitting state machine, staff lifecycle routes, time grants, shared tx helpers, candidate write gates (part of L-01, L-05, L-03 schema/bump base) | 11 edge DDL tables + shared `submission_revisions` on edge+central (edge 11→22 user tables, central 10→11), `PRAGMA foreign_keys=1` assert; `outboxTx` + `outbox_index` and `quarantineTx` insert-gated outbox; `bumpMutationTx`; `transitionSittingTx`, `provisionSittingTx`; `Pause`/`Resume`/`Terminate`/`Cancel`/`Activate`/`Expire` + `GrantTimeByStaff`; 7 HTTP routes (`/pause`, `/resume`, `/terminate`, `/cancel`, `/activate`, `/expire`, `/time-grant`); `IngestAnswers`/`Submit`/`Transfer` state & deadline gates; strict `decodeStrict`/`readReasonBody`; `backend/tests/lifecycle_test.go`. Staff `/finalize` HTTP route and receipt revisions land in Slice 2. | `gofmt`, `go build ./...`, `go vet ./...`, `go test ./...` from `backend/`; 27-file SHA-256 snapshot unchanged | COMPLETE (`dbfb6ba`, pushed per explicit approval) |
 | 2 | Versioned receipts, staff finalize, deadline worker, `security_test.go:469` approved edit (L-02) | `Receipt.Revision` + schema `revision` + TS `revision?: number` + 2 appended contract cases (38→40); `commitSubmission` refactor + `submission_revisions`; `FinalizeByStaff` + `POST /api/v1/edge/sittings/{id}/finalize`; `ProcessDueDeadlines` + `-deadline-interval` default 1s + `edge/deadline.go`; only `security_test.go:469` `"TIME_EXPIRED"`→`"SUBMITTED"` edit; central `applyItem` receipt revision compatibility (§2.5b `case "receipt"`) | `gofmt`, `go build/vet/test` from `backend/`; `npm test` + `npm run typecheck`; 40 contract cases with first 38 unchanged; snapshot diff showing 24 unchanged + exactly 3 approved changes | COMPLETE (`6f3931c`, pushed per explicit approval) |
 | 3 | Late-arrival review, central minimal compatibility, TS journal review handling (L-04) | Review domain methods (`ListReviewQueue`/`GetQuarantineDetail`/`DecideQuarantine` in `domain/review.go`) + `review_decisions` + `refreshReceiptTx` + `IngestAnswers` late-arrival `receiptChanged` + 3 staff HTTP routes; central §2.5b monotonic `quarantine_record` disposition lattice **and** `computeAnswerHashes` `answer_ops UNION submissions` SQL (board row shorthand “union only” was non-exhaustive); TS `DurableJournal` `review_pending_seqs?: number[]`; `apps/candidate-web/test/journal-review.test.ts` | Go build/vet/test green; `npm test` + `npm run typecheck`; all prior TS tests byte-identical; existing Go tests byte-identical (`lifecycle_test.go` append-only) | COMPLETE (uncommitted, paused for `next`) |
-| 4 | Health/sync projections plus close/purge and scope refinement (L-03, rest of L-05) | `touchConnectionTx` and connection/sync hooks; `RecordSyncAck` revision watermarks + conflict rows + `DeriveConnection`/`deriveSyncTx`; `/healthz` 4 keys unchanged; sitting health (14 keys), session status (4 top keys, 9 entry keys, pre-seeded state/connection/sync counts) GETs; candidate sync stays 8 top-level keys; central `/inspect` stays 4 count keys; `OperatorClose`/`PurgeClosedSession` close/purge gates and `checkStaffSessionScopeTx` post-purge guard; `backend/tests/health_test.go` | Go build/vet/test green; exact key-count checks in `health_test.go`; all prior Go tests byte-identical | PENDING |
+| 4 | Health/sync projections plus close/purge and scope refinement (L-03, rest of L-05) | `touchConnectionTx` and connection/sync hooks; `RecordSyncAck` revision watermarks + conflict rows + `DeriveConnection`/`deriveSyncTx`; `/healthz` 4 keys unchanged; sitting health (14 keys), session status (4 top keys, 9 entry keys, pre-seeded state/connection/sync counts) GETs; candidate sync stays 8 top-level keys; central `/inspect` stays 4 count keys; `OperatorClose`/`PurgeClosedSession` close/purge gates and `checkStaffSessionScopeTx` post-purge guard; `backend/tests/health_test.go` | Go build/vet/test green; exact key-count checks in `health_test.go`; all prior Go tests byte-identical; 27-file snapshot 24 unchanged + 3 approved Slice 2 changes + 0 missing | COMPLETE (uncommitted, paused for `next`) |
 | 5 | Synthetic-only retention and holds (L-06) | Operator-only explicit `RunRetention`, `SetRetentionHold`/`ReleaseRetentionHold` and operator HTTP routes; `ValidateRetentionPolicy` 403 when `SyntheticOnly != true` before 400 checks; MOCK-only, closed-session-only, hold-aware, all-or-nothing, fixed action order, 17-key `rows_affected` and 10-key report; `retention_runs` audit; never `staff_audit`/central/`LIVE`; `backend/tests/retention_test.go` (no `t.Parallel()`, no `t.Run`, no `time.Sleep`) | Go build/vet/test green; retention report shape and all-or-nothing checks; `RunRetention` never auto-runs; privacy item 6 description-only note (all 10 Status cells and line 3 stay `OPEN`) | PENDING |
 | 6 | Offline verified backup/restore (L-07) | `backend/internal/backup` (imports only `store` + `contracts` + stdlib) + CLI flags only (no HTTP); `VACUUM INTO` on dedicated `*sql.Conn`, manifest `<finalPath>.manifest.json` (exact fields), read-only verification DSN, fresh `.restore-partial`, migrate/checkpoint, close handles then rename; restore report exact fields; `backend/tests/backup_test.go` | Go build/vet/test green; abrupt `os.Exit(1)` durability/WAL and `SQLITE_FULL` rollback checks; physical hardware validation stays EXTERNAL | PENDING |
 
@@ -53,7 +53,7 @@ Protected-file integrity check: compare SHA-256 of every file in `C:\Users\elija
 
 ## Standing invariants (all slices)
 
-- No `git checkout --`, `git restore`, `git clean`, or worktrees. No commits or pushes without fresh explicit user approval: Slice 1 commit `dbfb6ba` and Slice 2 commit `6f3931c` (and pushes to `origin/main`) were explicit user-approved checkpoints; **Slice 3 must remain uncommitted/unpushed** unless the user explicitly approves a commit/push.
+- No `git checkout --`, `git restore`, `git clean`, or worktrees. No commits or pushes without fresh explicit user approval: Slice 1 commit `dbfb6ba`, Slice 2 commit `6f3931c`, and Slice 3 commit `67f5eca` (and pushes to `origin/main`) were explicit user-approved checkpoints; **Slice 4 must remain uncommitted/unpushed** unless the user explicitly approves a commit/push.
 - Existing Go tests byte-identical except the single approved `security_test.go:469` edit in Slice 2. Existing TS tests byte-identical.
 - New Go tests only in `lifecycle_test.go`, `health_test.go`, `retention_test.go`, `backup_test.go` under top-level `TestL01...`–`TestL07...` with zero `t.Run` and zero `time.Sleep`. New TS tests only in `apps/candidate-web/test/journal-review.test.ts`.
 - No edits to ADRs `014`–`017` or `docs/outreach/mnara-survey-email.txt` (SHA-256 `4a0867bc45949c343d6ed780ccb14e243973676c0c30cbad7a8f497b04d76f87`).
@@ -126,7 +126,7 @@ Protected-file integrity check: compare SHA-256 of every file in `C:\Users\elija
 
 - Post-slice reconciliation (recorded during Slice 3): after the Slice 2 log above was written, the user explicitly approved committing Slice 2 as `6f3931cf335b588cd4230fb231718a9ad207a960` (`6f3931c`, parent `dbfb6ba`) and pushing it to `origin/main`. At Slice 3 start and end, local `main` and `origin/main` both equal `6f3931c` (`0` ahead / `0` behind); all three protected files changed in Slice 2 are committed and clean in the working tree (`git diff HEAD` empty for all 27 protected files). Slice 3 left every Slice 2 decision and test byte-unchanged and sits **uncommitted** on top of `6f3931c`. Items listed as deferred to Slice 3 in the Slice 2 central compatibility note above (`case "quarantine_record"` lattice, `computeAnswerHashes` UNION, review domain/routes, `refreshReceiptTx` + `IngestAnswers` late-arrival hook, `journal.ts` `review_pending_seqs`, `journal-review.test.ts`) are now delivered in Slice 3 below. `RecordSyncAck` revision watermarks/conflict rows and health projections remain Slice 4 scope and are untouched.
 
-### Slice 3 - COMPLETE (**uncommitted and unpushed**, paused for `next`)
+### Slice 3 - COMPLETE (`67f5eca`, pushed under explicit user approval)
 
 - Scope delivered (L-04 + remaining §2.5b central compatibility + TS `DurableJournal` only; **no** Slice 4 health/close/purge/`RecordSyncAck` watermarks, Slice 5 retention, Slice 6 backup, Wave 3, Wave 4 retry/backoff, or new transport behavior):
   - **Edge review domain (`backend/internal/domain/review.go`, new, 525 lines):**
@@ -144,7 +144,7 @@ Protected-file integrity check: compare SHA-256 of every file in `C:\Users\elija
     - `computeAnswerHashes` sitting selection SQL changed from `SELECT sitting_id FROM submissions` to `SELECT sitting_id FROM answer_ops UNION SELECT sitting_id FROM submissions` (everything else byte-unchanged). Sittings with only committed `answer_ops` (no receipt) now get `answer_hashes` entries in `SyncAck` (edge `RecordSyncAck` upserts `central_hashes` as before); receipt-only/submission-only sittings still get the empty-op canonical hash. Board Slice 3 row's earlier shorthand “SQL union only” was non-exhaustive — both §2.5b central deltas belong to L-04/ADR 015 and both landed here.
   - **TS `DurableJournal` (`apps/candidate-web/src/journal.ts`, `+35/-6`):** adds `review_pending_seqs?: number[]` on `JournalSnapshot`; constructor normalizes/dedups/sorts (initializes `[]` on fresh journal); `pendingOperations()` and `buildAnswerBatch()` exclude review-pending seqs while `buildSubmitRequest().final_seq` stays max local seq; `applyAck` merges only `after_deadline` conflict seqs into sorted deduped `review_pending_seqs` and persists once iff `ack_seq` advanced or `review_pending_seqs` changed (fixes persist-only-on-`ack_seq` loss), keeps `TRANSFER_REQUIRED` and non-empty `conflicts` state rules, then holds `CONFLICT_PENDING_REVIEW` while review seqs or `AWAITING_REVIEW` receipt remain; `refreshResumeSaveState` keeps `TRANSFER_REQUIRED` sticky and settles cleared `CONFLICT_PENDING_REVIEW` to `SAVED`/`NOT_YET_RECEIVED`; `resume` clears `review_pending_seqs` on `SUBMITTED` receipt and returns `[]` with `CONFLICT_PENDING_REVIEW` iff `AWAITING_REVIEW` or non-empty review seqs (else `SAVED`) when submitted; `markSubmitted` clears seqs on `SUBMITTED` receipt and falls back to stored receipt status when called with no argument. Method signatures unchanged; no retry/backoff added.
 
-- Changed files for Slice 3 (working tree vs `HEAD` = `6f3931c`, all **uncommitted and unpushed**):
+- Changed files for Slice 3 (recorded at Slice 3 gate time vs then-`HEAD` = `6f3931c`; subsequently committed as `67f5eca` and pushed under explicit user approval):
   - New production file: `backend/internal/domain/review.go` (525 lines, untracked).
   - Modified production files (`git diff --numstat HEAD`): `backend/internal/domain/service.go` (`+13/-1`), `backend/internal/edge/server.go` (`+82/-0`), `backend/internal/central/server.go` (`+23/-6`), `apps/candidate-web/src/journal.ts` (`+35/-6`).
   - Tests: `backend/tests/lifecycle_test.go` (`+1639/-0` — pure tail append, zero pre-existing lines changed or deleted; no new imports; 6 top-level `TestL04...` functions + `l04...` helpers) and new untracked `apps/candidate-web/test/journal-review.test.ts` (249 lines, 7 `it` tests). **All 4 pre-existing Go test files (`security_test.go`, `durability_test.go`, `harness_test.go`, `regression_test.go`) and all 5 pre-existing TS test files are byte-identical to `HEAD`** (`git status`/`git diff HEAD` clean for them).
@@ -212,7 +212,86 @@ Protected-file integrity check: compare SHA-256 of every file in `C:\Users\elija
 
 - Privacy / outreach / ADR locks and non-claims:
   - ADRs `014`–`017` byte-unchanged; `docs/privacy/checklist.md` unchanged (all 10 item Status cells `OPEN` and line 3 `OPEN`, 10/10 `OPEN`); `docs/outreach/mnara-survey.md` unchanged (§27 12/12 `**OPEN**`); `docs/outreach/mnara-survey-email.txt` byte-unchanged and unsent by agent. Mnara unknowns and privacy items remain **OPEN**. All evidence above is synthetic/local software-level proof only; real SEB kiosk lockdown **EXTERNAL**, Q1 physical power-loss **EXTERNAL**, Q2 camera-disconnect **Unproven / EXTERNAL**, L-07 physical power/firmware/UPS validation **EXTERNAL**.
-  - **Commit state: Slice 3 is UNCOMMITTED and UNPUSHED.** No `git add`, `git commit`, or `git push` was performed for Slice 3. `HEAD` of both `main` and `origin/main` remains `6f3931cf335b588cd4230fb231718a9ad207a960`.
+  - **Commit state (at Slice 3 gate time): Slice 3 was UNCOMMITTED and UNPUSHED.** No `git add`, `git commit`, or `git push` was performed for Slice 3 during that slice. Post-slice reconciliation (recorded during Slice 4): the user explicitly approved committing Slice 3 as `67f5eca1e5c718612797e88fca10c1b96a11c96b` (`67f5eca`, parent `6f3931c`) and pushing it to `origin/main`. At Slice 4 start, local `main` and `origin/main` both equal `67f5eca` (`0` ahead / `0` behind); Slice 4 work sits **uncommitted** on top of `67f5eca`.
+
+### Slice 4 - COMPLETE (**uncommitted and unpushed**, paused for `next`)
+
+- Scope delivered (L-03 health/sync projection + remaining L-05 close/purge/scope coverage in `backend/tests/health_test.go` only; **no** production code edits, no Slice 5 retention, no Slice 6 backup, no Wave 3, no Wave 4 retry/backoff/UI/WebSockets/SSE, no new transport behavior):
+  - **Test-only Slice 4 coverage (`backend/tests/health_test.go`, untracked, gofmt-clean):** 14 top-level functions, all `TestL03...`/`TestL05...` with zero `t.Run`, zero `t.Sleep`, and zero `t.Parallel`.
+    1. `TestL03DeriveConnectionAndThresholdRules`
+    2. `TestL03TouchAndMutationSemantics`
+    3. `TestL03EventTouchOfflineSignalAndQuarantineRules`
+    4. `TestL03RecordSyncAckConflictsWatermarksAndReceiptRevisions`
+    5. `TestL03HealthAndStatusAuthScopeAndExactJSON`
+    6. `TestL03HealthzExactJSONGlobalPendingAndAgeRules`
+    7. `TestL03CandidateSyncExactJSONAndCredentialNoTouch`
+    8. `TestL03SharedOutboxScopeAcrossSittingsAndSessions`
+    9. `TestL03SyncPrecedenceAndWatermarkCutoffRules`
+    10. `TestL03StatusDeadlineRulesAndScopeOrdering`
+    11. `TestL03LifecycleGrantExpiryReviewSubmitAndReadNoTouch`
+    12. `TestL05OperatorCloseGatesExemptionsReplayAndExactJSON`
+    13. `TestL05PurgeGateOrderScopeAndFailedGateNoTouch`
+    14. `TestL05PurgeDeletesRetainsAuditPostPurgeScopeAndCentralInspect`
+  - Helper discipline: new helpers are only lowercase `l03...`/`l05...` (`l03SetNow`, `l03AuthForSitting`, `l03Health`, `l03Status`, `l03InsertOutbox`, `l03InsertConflict`, `l03InsertSittingRow`, `l03InsertClosure`, `l03InsertHealth`, `l03MustRFC3339`, `l03HealthColsSnapshot`, `l03SeedFiveHealthCols`, `l05ProvisionAndSubmit`, `l05CloseHTTP`, `l05PurgeHTTP`, `l05StatusHTTP`, `l05InspectCentral`, `l05StatusEntryMap`, `l05ExactKeys`, `l05AssertFiveNoTouch`). No existing helper modified.
+  - L-03 coverage: `DeriveConnection` threshold/parse boundaries (nil/missing last-seen=OFFLINE,nil; bad now/last-seen fail closed; exact stale/offline boundaries; future clamp to 0/ONLINE; half-second case asserts implementation behavior — age `10.5s` is STALE while returned `seconds_since_last_seen` truncates to 10), `SetHealthThresholds` validation (zero/non-positive/NaN/Inf/out-of-order), `touchConnectionTx` no-row no-op, authenticate/provision touch+bump, `TouchSittingCredential` success touch+bump + missing-row no-op, answer/event touch semantics (no heartbeat refresh on `TOUCHED` event), `OFFLINE_SIGNAL` offline precedence, quarantine touch+bump, `RecordSyncAck` rollback/no-op/conflict-watermark/accepted-receipt-revision advancement/clean-ack watermark clear/idempotent replay/committed_at gating, health auth scope and exact 14-key JSON, status auth scope and exact 4+9-key JSON including `SCHEDULED` count and 200 `[]` for no-sitting session, `/healthz` exact 4-key JSON + global pending + future-age clamp, candidate sync exact 8-key JSON + credential no-touch, shared outbox scope across sittings/sessions, sync precedence (`CONFLICT` over `PENDING`), clean-ack watermark cutoff behavior, malformed deadline 500 generic, lifecycle grant/expiry/review/submit/read no-touch rules.
+  - L-05 coverage: operator close gates/exemptions/replay/exact 6-key `CloseReport` JSON (including `Cache-Control: no-store`), close conflict 409 returns populated 6-key `CloseReport` directly (not domain error envelope), purge gate order (reason/role/scope/closed/pending/outbox/hash mismatch/unsubmitted-exemptions), failed-gate no-touch/no-delete, successful purge deletes target rows and retains `staff_audit`/`sitting_transitions`/`time_grants`/`review_decisions`/`retention_runs`/`session_closures`/`session_assessment_class`/`submission_revisions`, post-purge scope (original operator with prior `operator_close` audit can read 200 empty sittings; fresh same-institution operator without prior audit gets 403; repeat purge by same authorized actor succeeds and adds another `purge_closed_session` audit; purge-after-purge by fresh operator denied), central inspect remains available and returns exact 4 numeric count keys after edge purge.
+
+- Changed files for Slice 4 (working tree vs `HEAD` = `67f5eca`, all **uncommitted and unpushed**):
+  - New test file: `backend/tests/health_test.go` (untracked).
+  - Existing modified production files left in place and not modified by Slice 4 test work: `backend/internal/domain/service.go` (`+352/-28` in working tree), `backend/internal/edge/server.go` (`+28/-0`), `backend/internal/domain/health.go` (new, untracked).
+  - Doc: `docs/delivery-board.md` (this update only).
+  - Untouched by Slice 4 edits: all pre-existing Go test files (`security_test.go`, `durability_test.go`, `harness_test.go`, `regression_test.go`, `lifecycle_test.go`), all 5 pre-existing TS test files, contracts/schemas/fixtures, `apps/candidate-web/src/journal.ts`, ADRs `014`–`017`, `docs/privacy/checklist.md`, `docs/outreach/mnara-survey-email.txt`, and `docs/outreach/mnara-survey.md`.
+
+- Exact gates run on final Slice 4 working tree (each run separately with explicit workdir, never chained with `&&`, all exit 0):
+  - Workdir `C:\HOME\apex\backend`:
+    - `gofmt -w tests/health_test.go` → exit 0, **no output**.
+    - `gofmt -l internal tests cmd` → exit 0, **no output**.
+    - `go build ./...` → exit 0, **no output**.
+    - `go vet ./...` → exit 0, **no output**.
+    - `go test ./...` → exit 0, exact output:
+      ```text
+      ?   	apex/backend/cmd/central	[no test files]
+      ?   	apex/backend/cmd/edge	[no test files]
+      ?   	apex/backend/internal/central	[no test files]
+      ok  	apex/backend/internal/contracts	(cached)
+      ?   	apex/backend/internal/deviceauth	[no test files]
+      ?   	apex/backend/internal/domain	[no test files]
+      ?   	apex/backend/internal/edge	[no test files]
+      ?   	apex/backend/internal/logsafe	[no test files]
+      ?   	apex/backend/internal/store	[no test files]
+      ok  	apex/backend/tests	91.750s
+      ```
+
+- Hash / protected-snapshot / classification results (27-file pre-Wave-2 snapshot `C:\Users\elija\AppData\Local\Temp\opencode\verify_wave2.py`, `sha256` map, **27** keys):
+  - `Total keys in sha256 map: 27`
+  - `Unchanged vs snapshot (24)`
+  - `Changed vs snapshot (3)`
+  - `Missing vs snapshot (0)`
+  - Unchanged (24): `apps/candidate-web/test/contracts.test.ts`, `apps/candidate-web/test/journal.test.ts`, `apps/candidate-web/test/regression.test.ts`, `apps/candidate-web/test/seb-probe.test.ts`, `apps/candidate-web/test/seb-survival.test.ts`, `backend/tests/durability_test.go`, `backend/tests/harness_test.go`, `backend/tests/regression_test.go`, `contracts/schemas/v1/answer-ack.schema.json`, `contracts/schemas/v1/answer-batch.schema.json`, `contracts/schemas/v1/answer-operation.schema.json`, `contracts/schemas/v1/event-ack.schema.json`, `contracts/schemas/v1/event-batch.schema.json`, `contracts/schemas/v1/event-envelope.schema.json`, `contracts/schemas/v1/quarantine-record.schema.json`, `contracts/schemas/v1/receipt.schema.json`, `contracts/schemas/v1/sitting-sync-state.schema.json`, `contracts/schemas/v1/submit-request.schema.json`, `contracts/schemas/v1/sync-ack.schema.json`, `contracts/schemas/v1/sync-batch.schema.json`, `contracts/schemas/v1/transfer-request.schema.json`, `contracts/schemas/v1/transfer-response.schema.json`, `docs/outreach/mnara-survey-email.txt`, `docs/privacy/checklist.md`.
+  - Changed (3, approved Slice 2 files only): `backend/tests/security_test.go`, `contracts/fixtures/v1/contract-cases.json`, `contracts/schemas/v1/definitions.schema.json`.
+  - Missing (0): none.
+  - Verifier also printed LF→CRLF warnings for `backend/internal/domain/service.go` and `backend/internal/edge/server.go`; warnings only, no file content changes.
+
+- Key Slice 4 behavior decisions captured by tests (implementation-aligned):
+  - `DeriveConnection` compares raw durations before integer truncation: a 10.5s age is classified `STALE` (`> staleAfter`) while `seconds_since_last_seen` is truncated to `10`.
+  - `GrantTimeByStaff` uses `Service.Now()` as the base when no future deadline exists; deterministic grant assertions set `Service.Now` via `l03SetNow` before calling.
+  - `IngestAnswers` touches connection and bumps mutation; submit bumps mutation but does not touch the five connection columns; `FinalizeByStaff` after `SUBMITTED` is idempotent receipt return (not conflict) and does not touch/bump.
+  - Malformed deadline in a session status projection fails closed as HTTP 500 generic error (`{"error":"internal error"}`); malformed-deadline coverage uses an isolated session.
+  - Clean `RecordSyncAck` watermark advancement for a sitting requires the sitting’s answer hash to be present in `AnswerHashes`; a clean ack with an empty hash map does not advance that sitting’s clean watermark.
+  - `l03SeedFiveHealthCols` UPSERTs `sitting_health` because provision/authenticate may already create the row.
+  - Closure-only empty-session status for the default institution operator requires a prior `operator_close` audit for that session.
+  - Central `/api/v1/inspect/sittings/{id}` returns numeric count fields (`answer_ops`, `events`, `quarantine`, `submissions`), not arrays.
+  - Purge-success central-inspect proof drains edge outbox with the real harness clock so central receives the submission; close-gate tests avoid `drainOutbox` and instead mark outbox delivered + insert matching `central_hashes` deterministically.
+  - Close conflict is special-cased: HTTP 409 returns the populated 6-key `CloseReport` body directly; purge/conflict errors use the normal domain error envelope.
+  - Repeat purge by the same authorized actor succeeds and inserts another `purge_closed_session` audit row.
+  - Post-purge status: original operator with prior `operator_close` audit gets 200 with empty `sittings`; fresh same-institution operator without prior audit gets 403; purge-after-purge by that fresh operator also gets 403.
+
+- Non-claims / locks unchanged:
+  - Privacy checklist remains 10/10 `OPEN` (line 3 and all 10 Status cells `OPEN`); Mnara §27 remains 12/12 `OPEN`; `docs/outreach/mnara-survey-email.txt` unchanged and unsent by agent.
+  - ADRs `014`–`017` unchanged. Real SEB kiosk lockdown **EXTERNAL**. Q1 physical power-loss **EXTERNAL**. Q2 camera-disconnect **Unproven / EXTERNAL**. L-07 physical power/firmware/UPS validation **EXTERNAL**.
+  - All evidence above is synthetic/local software-level proof only.
+
+- **Commit state: Slice 4 is UNCOMMITTED and UNPUSHED.** No `git add`, `git commit`, or `git push` was performed for Slice 4. `HEAD` of both `main` and `origin/main` remains `67f5eca1e5c718612797e88fca10c1b96a11c96b`.
 
 ## Pause rule
 
